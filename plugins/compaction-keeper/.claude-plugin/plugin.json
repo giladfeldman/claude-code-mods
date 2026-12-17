@@ -1,0 +1,46 @@
+{
+  "name": "compaction-keeper",
+  "version": "1.0.1",
+  "description": "Tells Claude Code's summariser what every compaction must keep (goal, decisions, verified work, next steps, your state file), tells Claude afterwards that the chat was compacted, and can warn Claude before an automatic compaction.",
+  "author": { "name": "Gilad Feldman" },
+  "license": "AGPL-3.0-only",
+  "types": "./types/index.d.ts",
+  "userConfig": {
+    "stateFile": {
+      "type": "string",
+      "title": "State file",
+      "description": "Path of a plan or progress file to hand to every compaction as the authoritative plan ({cwd} = the session's folder, ~ = home). Empty: none.",
+      "default": ""
+    },
+    "extraInstructions": {
+      "type": "string",
+      "title": "Extra summary instructions",
+      "description": "Text appended to the summary instructions, or the path of a file holding it. Empty: none.",
+      "default": ""
+    },
+    "notice": {
+      "type": "boolean",
+      "title": "Size notice",
+      "description": "Warn Claude once per compaction cycle shortly before an automatic compaction.",
+      "default": false
+    },
+    "noticeLead": {
+      "type": "number",
+      "title": "Notice lead (tokens)",
+      "description": "How many tokens before the expected compaction point the notice fires.",
+      "default": 50000
+    },
+    "noticeText": {
+      "type": "string",
+      "title": "Notice text",
+      "description": "What the notice asks Claude to do. May use {tokens}, {point}, {window}, {stateFile}. Empty: ask for a progress note.",
+      "default": ""
+    },
+    "window": {
+      "type": "number",
+      "title": "Compaction window (tokens)",
+      "description": "Override the compaction window used to place the notice. 0: read CLAUDE_CODE_AUTO_COMPACT_WINDOW, then modelSettings for the chat's model, then autoCompactWindow, then the model's default.",
+      "default": 0
+    }
+  }
+}

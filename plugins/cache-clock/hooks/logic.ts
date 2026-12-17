@@ -1,0 +1,488 @@
+// cache-clock: pure functions (no `$`), tested in logic.test.ts.
+
+import type { CacheClockClock, CacheClockMode, CacheClockPing, CacheClockTtlSource, CacheClockWarm } from '../types'
+
+// ---------------------------------------------------------------- constants
+
+export const SEC = 1_000
+export const MIN = 60 * SEC
+export const HOUR = 60 * MIN
+
+export const TTL_5M = 5 * MIN
+export const TTL_1H = HOUR
+export const TTL_DEMO = 60 * SEC
+
+export const MANUAL_LEAD_MS = 45 * SEC
+export const AUTO_PING_AGE_MS = 50 * MIN
+export const MANUAL_MAX_MS = 2 * HOUR
+export const MANUAL_MAX_PINGS = 30
+export const AUTO_IDLE_MS = 3 * HOUR
+export const PILOT_SPAN_MS = 8 * HOUR
+export const PING_TIMEOUT_MS = 2 * MIN
+export const RETRY_MS = 20 * SEC
+export const MAX_FAILURES = 3
+export const SLEEP_GAP_MS = 2 * MIN
+
+export const SIZE_CAP = 300_000
+export const BIG_CHAT = 150_000
+export const AUTO_COMPACT_AT = 200_000
+export const OFFER_COLD_AT = 100_000
+export const OFFER_WARM_AT = 250_000
+export const OFFER_MIN_WORDS = 6
+export const COMPACT_QUIET_MS = 10 * MIN
+export const CLASSIFY_MAX_CHARS = 2_000
+export const INSTRUCTION_MSG_CHARS = 1_500
+export const COMPACT_WAIT_MS = 5 * MIN
+export const SHRINK_RATIO = 0.6
+export const HELD_MAX_AGE_MS = 7 * 24 * HOUR
+export const WHY_MAX = 160
+export const LOG_KEEP = 200
+
+/** The line under a big cold chat. */
+export const BIG_COLD_LINE =
+  'A big chat gone cold: start new work here and you are offered to compact first; if you are done here, move the work to a fresh chat.'
+
+export const PING_PROMPT =
+  'Keep-alive check from the cache-clock mod, no work needed: you have no tools here. Reply with the single word OK, straight away.'
+
+export const LABEL_NEW = 'starts a new task'
+export const LABEL_CONTINUES = 'continues or resumes earlier work'
+
+export const OPT_COMPACT = 'Compact first, then send'
+export const OPT_AS_IS = 'Send as is'
+export const OPT_NEW_CHAT = "Don't send, I'll start a new chat"
+export const ASK_HEADER = 'Compact?'
+
+// ---------------------------------------------------------------- small formatters
+
+/** The home folder from the plugin's install path (the part before `/.claude/`), or ''. */
+export function homeFromRoot(root: string): string {
+  const p = root.replace(/\\/g, '/')
+  const i = p.indexOf('/.claude/')
+  return i > 0 ? p.slice(0, i) : ''
+}
+
+export function mmss(ms: number): string {
+  const s = Math.max(0, Math.ceil(ms / 1000))
+  return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`
+}
+
+export function kTokens(tokens: number): string {
+  return `${Math.round(Math.max(0, tokens) / 1000)}k`
+}
+
+/** "just now" / "N min ago" / "N h ago". */
+export function coldAgo(ms: number): string {
+  if (ms < MIN) return 'just now'
+  if (ms < HOUR) return `${Math.floor(ms / MIN)} min ago`
+  return `${Math.floor(ms / HOUR)} h ago`
+}
+
+export function ttlLabel(ttlMs: number, source: CacheClockTtlSource): string {
+  if (source === 'demo') return '60 s demo cache, this chat only'
+  const len = ttlMs >= TTL_1H ? '1 hour cache' : ttlMs >= TTL_5M ? '5 min cache' : `${Math.round(ttlMs / 1000)} s cache`
+  return source === 'detected' ? `${len}, as Anthropic's last reply set it` : `${len}, a guess until the first reply`
+}
+
+export function bar(fraction: number, cells = 20): string {
+  const f = Math.min(1, Math.max(0, fraction))
+  const full = Math.round(f * cells)
+  return '█'.repeat(full) + '░'.repeat(cells - full)
+}
+
+export type Tone = 'success' | 'warning' | 'error'
+
+/** Green above half, amber below half, red in the last 60 s. */
+export function warmTone(remainingMs: number, ttlMs: number): Tone {
+  if (remainingMs <= 60 * SEC) return 'error'
+  if (remainingMs > ttlMs / 2) return 'success'
+  return 'warning'
+}
+
+export function wordCount(text: string): number {
+  return text.trim().split(/\s+/).filter(Boolean).length
+}
+
+export function collapse(text: string): string {
+  return text.replace(/\s+/g, ' ').trim()
+}
+
+/** UTC ISO to the second: 2026-12-13T10:00:00Z. */
+export function isoSeconds(ms: number): string {
+  return new Date(ms).toISOString().replace(/\.\d{3}Z$/, 'Z')
+}
+
+/** A file-name-safe timestamp: 20261213T100000123Z. */
+export function stamp(ms: number): string {
+  return new Date(ms).toISOString().replace(/[-:.]/g, '')
+}
+
+export function errText(err: unknown): string {
+  return collapse(err instanceof Error ? err.message : String(err)).slice(0, 200)
+}
+
+// ---------------------------------------------------------------- switches
+
+export type Switches = { off: boolean; hidden: boolean; autowarm: boolean }
+export const NO_SWITCHES: Switches = { off: false, hidden: false, autowarm: true }
+
+/** Reads switches.json; throws on broken JSON (the caller keeps what it had). */
+export function parseSwitches(json: string): Switches {
+  const data: unknown = JSON.parse(json)
+  if (!data || typeof data !== 'object' || Array.isArray(data)) throw new Error('switches.json is not an object')
+  const o = data as Record<string, unknown>
+  return {
+    off: o['cache-clock'] === false,
+    hidden: o['cache-clock:hidden'] === true,
+    autowarm: o['cache-clock:autowarm'] !== false,
+  }
+}
+
+/**
+ * The switches file with one key changed (`undefined` removes it), pretty-printed.
+ * Returns null when the existing file is broken, so nobody else's keys are lost.
+ */
+export function setSwitchKey(existing: string | null, key: string, value: unknown): string | null {
+  let o: Record<string, unknown> = {}
+  if (existing !== null && existing.trim() !== '') {
+    try {
+      const data: unknown = JSON.parse(existing)
+      if (!data || typeof data !== 'object' || Array.isArray(data)) return null
+      o = { ...(data as Record<string, unknown>) }
+    } catch {
+      return null
+    }
+  }
+  if (value === undefined) delete o[key]
+  else o[key] = value
+  return `${JSON.stringify(o, null, 2)}\n`
+}
+
+// ---------------------------------------------------------------- transcript
+
+export type Scan = { ttlMs: number | null; lastAssistantMs: number; lastBoundaryMs: number }
+
+/** Parses transcript_scan.py's output. Throws when it is not the expected JSON. */
+export function parseScan(stdout: string): Scan {
+  const o = JSON.parse(stdout) as Record<string, unknown>
+  if (!o || typeof o !== 'object') throw new Error('scan output is not an object')
+  if (typeof o.error === 'string') throw new Error(o.error)
+  const ttl = o.ttl === '1h' ? TTL_1H : o.ttl === '5m' ? TTL_5M : null
+  const t = (v: unknown) => (typeof v === 'string' && Number.isFinite(Date.parse(v)) ? Date.parse(v) : 0)
+  return { ttlMs: ttl, lastAssistantMs: t(o.lastAssistantTs), lastBoundaryMs: t(o.lastBoundaryTs) }
+}
+
+// ---------------------------------------------------------------- clock
+
+export function emptyClock(): CacheClockClock {
+  return { lastReplyEnd: 0, realReplyEnd: 0, ttlMs: TTL_5M, ttlSource: 'default', detectedTtlMs: null, tokens: 0, now: 0 }
+}
+
+export function expiresAt(c: CacheClockClock): number {
+  return c.lastReplyEnd + c.ttlMs
+}
+
+export function isCold(c: CacheClockClock, now: number): boolean {
+  return c.lastReplyEnd > 0 && now >= expiresAt(c)
+}
+
+// ---------------------------------------------------------------- keep warm
+
+export function newWarm(mode: CacheClockMode, now: number, lastPersonMsgAt: number, realReplyEnd: number): CacheClockWarm {
+  return {
+    mode,
+    startedAt: now,
+    pings: 0,
+    failures: 0,
+    retryAt: 0,
+    lastPingAt: 0,
+    sending: false,
+    last: null,
+    lastPersonMsgAt,
+    msgSincePing: false,
+    prevOk: false,
+    prevSize: -1,
+    pilotSince: realReplyEnd || now,
+  }
+}
+
+/** Why a start is refused, or null when it may start. */
+export function startRefusal(mode: CacheClockMode, c: CacheClockClock, now: number): string | null {
+  if (c.lastReplyEnd === 0) return 'There has been no reply in this chat yet, so there is no cache to keep warm. It can start after the first reply.'
+  if (mode !== 'manual' && c.ttlMs < TTL_1H)
+    return 'Auto keep warm needs a 1-hour cache; this chat has a shorter one. Use manual keep warm (/keepwarm) instead.'
+  if (isCold(c, now))
+    return 'The cache is already cold: a ping now would re-write the whole chat at full price. Keep warm can start after the next reply.'
+  if (c.tokens >= SIZE_CAP)
+    return `This chat is at ${kTokens(c.tokens)} tokens and about to compact, so keep warm stays off. Use /compact or start a new chat.`
+  return null
+}
+
+/** When the next ping is due. */
+export function nextDue(w: CacheClockWarm, c: CacheClockClock): number {
+  if (w.retryAt > 0) return w.retryAt
+  return w.mode === 'manual' ? expiresAt(c) - MANUAL_LEAD_MS : c.lastReplyEnd + AUTO_PING_AGE_MS
+}
+
+export type TickInput = {
+  now: number
+  /** The previous tick's time; 0 for the first tick after a load or a (re)start of the timer. */
+  lastTickAt: number
+  off: boolean
+  hidden: boolean
+  autowarm: boolean
+  warm: CacheClockWarm
+  clock: CacheClockClock
+  working: boolean
+  inFlight: boolean
+}
+
+export type StopReason = { why: string; restart: string }
+export type TickAction = { kind: 'stop'; reason: StopReason } | { kind: 'ping' } | { kind: 'wait' }
+
+const RESTART_BUTTON = 'Press "Keep warm" or type /keepwarm to start again.'
+
+/** One tick's decision. Stop rules come first, then the busy guards, then the due time. */
+export function decideTick(t: TickInput): TickAction {
+  const { now, warm: w, clock: c } = t
+  const stop = (why: string, restart = RESTART_BUTTON): TickAction => ({ kind: 'stop', reason: { why, restart } })
+  if (t.lastTickAt > 0 && now - t.lastTickAt > SLEEP_GAP_MS) return stop('the computer slept or hibernated')
+  if (t.off) return stop('the mod was turned off', 'Turn cache-clock on in /mods, then start keep warm again.')
+  if (t.hidden && w.mode !== 'pilot') return stop('the clock was hidden', 'Type /cacheclock show, then start keep warm again.')
+  if (w.mode === 'pilot' && !t.autowarm) return stop('the pilot switch is off')
+  if (w.mode === 'manual') {
+    if (now - w.startedAt >= MANUAL_MAX_MS) return stop('it ran for its 2-hour limit')
+    if (w.pings >= MANUAL_MAX_PINGS) return stop(`it sent its ${MANUAL_MAX_PINGS}-ping limit`)
+  }
+  if (w.mode === 'auto' && now - (w.lastPersonMsgAt || w.startedAt) >= AUTO_IDLE_MS)
+    return stop('3 hours passed since your last message', 'Press "Auto keep warm" or type /keepwarm auto to start again.')
+  if (w.mode === 'pilot' && now - w.pilotSince >= PILOT_SPAN_MS) return stop('8 hours passed since the last reply')
+  if (w.failures >= MAX_FAILURES) return stop(`${MAX_FAILURES} pings in a row failed`)
+  if (c.tokens >= SIZE_CAP) return stop(`the chat reached ${kTokens(c.tokens)} tokens and is about to compact`, 'Use /compact or start a new chat.')
+  // Busy guards: only after every stop rule, so a stuck flag never keeps keep warm alive.
+  if (t.inFlight || w.sending) return { kind: 'wait' }
+  if (t.working) return { kind: 'wait' }
+  if (now < nextDue(w, c)) return { kind: 'wait' }
+  if (now >= expiresAt(c))
+    return stop(
+      w.failures > 0 ? 'a ping failed and the cache ran out before the retry' : 'the cache was already cold when a ping was due',
+      'Keep warm can start again after the next reply.',
+    )
+  return { kind: 'ping' }
+}
+
+export type PingOutcome =
+  | { kind: 'ok'; usage: { read: number; write: number; input: number; out: number } }
+  | { kind: 'failed'; error: string }
+  | { kind: 'nothing-to-fork' }
+
+export type PingApplied = { warm: CacheClockWarm; lastReplyEnd: number; stop: StopReason | null; ping: CacheClockPing }
+
+/** Folds a ping's outcome into the run. `startAt` is when the ping was sent. */
+export function applyPing(w: CacheClockWarm, c: CacheClockClock, outcome: PingOutcome, startAt: number): PingApplied {
+  const n = w.pings + 1
+  if (outcome.kind === 'nothing-to-fork') {
+    const ping: CacheClockPing = { n, ok: false, read: 0, write: 0, input: 0, out: 0, error: 'nothing to fork' }
+    return {
+      warm: { ...w, sending: false, pings: n, lastPingAt: startAt, last: ping },
+      lastReplyEnd: c.lastReplyEnd,
+      stop: { why: 'no reply to keep warm yet', restart: 'Keep warm can start after the next reply.' },
+      ping,
+    }
+  }
+  if (outcome.kind === 'failed') {
+    const failures = w.failures + 1
+    const ping: CacheClockPing = { n, ok: false, read: 0, write: 0, input: 0, out: 0, error: outcome.error || 'failed' }
+    return {
+      warm: { ...w, sending: false, pings: n, failures, retryAt: startAt + RETRY_MS, lastPingAt: startAt, last: ping, prevOk: false },
+      lastReplyEnd: c.lastReplyEnd,
+      stop: failures >= MAX_FAILURES ? { why: `${MAX_FAILURES} pings in a row failed (last: ${ping.error})`, restart: RESTART_BUTTON } : null,
+      ping,
+    }
+  }
+  const u = outcome.usage
+  const ping: CacheClockPing = { n, ok: true, read: u.read, write: u.write, input: u.input, out: u.out, error: '' }
+  const size = u.read + u.write + u.input
+  let stop: StopReason | null = null
+  if (w.mode === 'auto' && w.prevOk && !w.msgSincePing && size === w.prevSize)
+    stop = { why: 'two pings in a row found the chat unchanged with no message from you (abandoned)', restart: 'Press "Auto keep warm" or type /keepwarm auto to start again.' }
+  if (!stop && w.mode === 'manual' && n >= MANUAL_MAX_PINGS) stop = { why: `it sent its ${MANUAL_MAX_PINGS}-ping limit`, restart: RESTART_BUTTON }
+  return {
+    warm: { ...w, sending: false, pings: n, failures: 0, retryAt: 0, lastPingAt: startAt, last: ping, prevOk: true, prevSize: size, msgSincePing: false },
+    lastReplyEnd: Math.max(c.lastReplyEnd, startAt),
+    stop,
+    ping,
+  }
+}
+
+export function modeName(mode: CacheClockMode): string {
+  return mode === 'manual' ? 'Keep warm' : mode === 'auto' ? 'Auto keep warm' : 'Silent keep warm'
+}
+
+/** The status line under the band, and whether it is a warning (red) line. */
+export function statusLine(w: CacheClockWarm, c: CacheClockClock, now: number): { text: string; isAlert: boolean } {
+  const parts = [modeName(w.mode)]
+  if (w.sending) parts.push(`sending ping ${w.pings + 1}`)
+  else if (w.pings === 0) parts.push(`first ping in ${mmss(nextDue(w, c) - now)}`)
+  else parts.push(`ping ${w.pings} · next in ${mmss(nextDue(w, c) - now)}`)
+  let isAlert = false
+  const last = w.last
+  if (last && !last.ok) {
+    parts.push(`last ping failed (${last.error}), trying again`)
+    isAlert = true
+  } else if (last && last.write > last.read) {
+    parts.push(`the cache had gone cold; ping ${last.n} wrote ${kTokens(last.write)} tokens again`)
+    isAlert = true
+  } else if (last) {
+    parts.push(`last ping read ${kTokens(last.read)} cached tokens`)
+  }
+  return { text: parts.join(' · '), isAlert }
+}
+
+// ---------------------------------------------------------------- pilot JSONL
+
+export type PilotEvent =
+  | { sid: string; ts: string; ev: 'start'; tokens: number }
+  | { sid: string; ts: string; ev: 'ping'; n: number; read: number; write: number; out: number; input: number; tokens: number; minIdle: number; error: string }
+  | { sid: string; ts: string; ev: 'wake'; pings: number; minSincePing: number; minIdle: number; tokens: number }
+  | { sid: string; ts: string; ev: 'stop'; pings: number; why: string }
+
+const whole = (ms: number) => Math.max(0, Math.floor(ms / MIN))
+
+export function evStart(sid: string, now: number, tokens: number): PilotEvent {
+  return { sid, ts: isoSeconds(now), ev: 'start', tokens }
+}
+
+export function evPing(sid: string, now: number, p: CacheClockPing, tokens: number, realReplyEnd: number): PilotEvent {
+  return { sid, ts: isoSeconds(now), ev: 'ping', n: p.n, read: p.read, write: p.write, out: p.out, input: p.input, tokens, minIdle: whole(now - realReplyEnd), error: p.ok ? '' : p.error || 'failed' }
+}
+
+export function evWake(sid: string, now: number, pings: number, lastPingAt: number, prevRealReplyEnd: number, tokens: number): PilotEvent {
+  return { sid, ts: isoSeconds(now), ev: 'wake', pings, minSincePing: whole(now - lastPingAt), minIdle: whole(now - prevRealReplyEnd), tokens }
+}
+
+export function evStop(sid: string, now: number, pings: number, why: string): PilotEvent {
+  return { sid, ts: isoSeconds(now), ev: 'stop', pings, why: collapse(why).slice(0, WHY_MAX) }
+}
+
+// ---------------------------------------------------------------- compact-first
+
+export type ColdState = { cold: boolean; ageMs: number; tokens: number }
+
+export type CompactPlan = 'send' | 'auto' | 'offer'
+
+export function compactPlan(s: ColdState, words: number): CompactPlan {
+  if (s.cold && s.tokens >= AUTO_COMPACT_AT) return 'auto'
+  if (((s.cold && s.tokens >= OFFER_COLD_AT) || (!s.cold && s.tokens >= OFFER_WARM_AT)) && words >= OFFER_MIN_WORDS) return 'offer'
+  return 'send'
+}
+
+/** True when the chat was compacted with no reply since. */
+export function alreadyCompacted(o: { seenCompactionAt: number; realReplyEnd: number; scan: Scan | null }): boolean {
+  if (o.seenCompactionAt > 0 && o.seenCompactionAt >= o.realReplyEnd) return true
+  const s = o.scan
+  return !!s && s.lastBoundaryMs > 0 && s.lastBoundaryMs >= s.lastAssistantMs
+}
+
+export function compactInstructions(message: string): string {
+  const head = collapse(message).slice(0, INSTRUCTION_MSG_CHARS)
+  return `Keep what the next task needs: the goals, decisions, open work, file paths and facts it depends on. The person's next message, sent right after this compaction, begins: """${head}"""`
+}
+
+export function offerQuestion(s: ColdState): string {
+  const when = s.cold ? `This chat's cache went cold ${coldAgo(s.ageMs)} and it holds ${kTokens(s.tokens)} tokens.` : `This chat holds ${kTokens(s.tokens)} tokens.`
+  return `${when} Compacting first reads the old chat once; later turns then re-read only the short summary. If this work does not need this chat, a new chat is cheaper still. Compact before sending?`
+}
+
+// ---------------------------------------------------------------- attachments
+
+const EXT: Record<string, string> = {
+  'image/png': 'png',
+  'image/jpeg': 'jpg',
+  'image/jpg': 'jpg',
+  'image/gif': 'gif',
+  'image/webp': 'webp',
+  'application/pdf': 'pdf',
+}
+
+/** png/jpg/gif/webp/pdf from the media type, else the pasted file's extension, else bin. */
+export function extFor(mediaType: string | undefined, filename: string | undefined): string {
+  const byType = EXT[(mediaType ?? '').toLowerCase().split(';')[0]!.trim()]
+  if (byType) return byType
+  const m = /\.([A-Za-z0-9]{1,8})$/.exec(filename ?? '')
+  return m ? m[1]!.toLowerCase() : 'bin'
+}
+
+export function heldNote(paths: readonly string[]): string {
+  if (!paths.length) return ''
+  const head = `[${paths.length} attachment${paths.length === 1 ? ' was' : 's were'} saved as files while the chat compacted; open each with the Read tool:`
+  return `\n\n${head}\n${paths.map(p => `- ${p}`).join('\n')}]`
+}
+
+export type MediaSlice = { base64?: string; mediaType?: string; next?: number; deny?: string; unreadable?: string }
+export type AttachmentItem = { id?: string; mediaType?: string; filename?: string }
+export type SaveDeps = {
+  read: (id: string, offset: number | undefined) => Promise<MediaSlice>
+  write: (path: string, base64: string) => Promise<void>
+}
+
+const MAX_SLICES = 256
+
+/**
+ * Reads every attachment whole (following slices to the end) and writes each to
+ * `dir/<sid8>-<stamp>-<n>.<ext>`. Throws on any item with no handle, denied,
+ * unreadable, empty, or not written: the caller then compacts nothing.
+ */
+export async function saveAttachments(deps: SaveDeps, items: readonly AttachmentItem[], dir: string, sid: string, now: number): Promise<string[]> {
+  // Read everything first, so a later failure writes nothing half-way.
+  const blobs: { base64: string; ext: string }[] = []
+  for (let i = 0; i < items.length; i++) {
+    const item = items[i]!
+    if (!item.id) throw new Error(`attachment ${i + 1} has no handle`)
+    let base64 = ''
+    let mediaType = item.mediaType
+    let offset: number | undefined
+    for (let slices = 0; ; slices++) {
+      if (slices >= MAX_SLICES) throw new Error(`attachment ${i + 1} has too many slices`)
+      const part = await deps.read(item.id, offset)
+      if (part.deny !== undefined) throw new Error(`attachment ${i + 1} denied: ${part.deny}`)
+      if (part.unreadable !== undefined) throw new Error(`attachment ${i + 1} unreadable: ${part.unreadable}`)
+      base64 += part.base64 ?? ''
+      mediaType = part.mediaType || mediaType
+      if (part.next === undefined) break
+      offset = part.next
+    }
+    if (!base64) throw new Error(`attachment ${i + 1} is empty`)
+    blobs.push({ base64, ext: extFor(mediaType, item.filename) })
+  }
+  const paths: string[] = []
+  const at = stamp(now)
+  for (let i = 0; i < blobs.length; i++) {
+    const path = `${dir}/${sid.slice(0, 8)}-${at}-${i + 1}.${blobs[i]!.ext}`
+    await deps.write(path, blobs[i]!.base64)
+    paths.push(path)
+  }
+  return paths
+}
+
+// ---------------------------------------------------------------- logging
+
+export function logLine(now: number, sid: string, text: string): string {
+  return `${new Date(now).toISOString()} ${(sid || '--------').slice(0, 8)} ${collapse(text)}`
+}
+
+export function appendCapped(old: string, line: string, keep = LOG_KEEP): string {
+  const lines = old ? old.replace(/\r?\n$/, '').split(/\r?\n/).filter(l => l !== '') : []
+  lines.push(line)
+  return `${lines.slice(-keep).join('\n')}\n`
+}
+
+/** The autotest file's `until`, or null when the file is broken. */
+export function parseAutotest(json: string): number | null {
+  try {
+    const o = JSON.parse(json) as Record<string, unknown>
+    return o && typeof o === 'object' && typeof o.until === 'number' ? o.until : null
+  } catch {
+    return null
+  }
+}

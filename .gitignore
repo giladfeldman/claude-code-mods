@@ -1,0 +1,7 @@
+tmp/
+node_modules/
+
+communications/
+
+# runtime logs a mod may write beside itself
+plugins/*/.claude/
