@@ -99,6 +99,6 @@ This software is licensed under the [GNU Affero General Public License v3.0](LIC
 
 **How to cite.** If you use this software in research, please cite it. GitHub's *Cite this repository* button (from [CITATION.cff](CITATION.cff)) gives APA and BibTeX. In APA style:
 
-> Feldman, G. (2026). *claude-code-mods* [Computer software].
+> Feldman, G. (2026). *claude-code-mods* [Computer software]. https://github.com/giladfeldman/claude-code-mods
 
 <!-- license-citation:end -->
