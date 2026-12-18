@@ -46,6 +46,11 @@ claude plugin uninstall <mod>@claude-code-mods
 claude plugin marketplace remove claude-code-mods
 ```
 
+**Before `marketplace remove`, back up `~/.claude/settings.json`.** Removing the marketplace also
+deletes the saved settings of every mod that came from it (the `pluginConfigs` entries, for example
+compaction-keeper's notice size). Installing again does not bring them back. If you only want to
+switch a mod off, use `claude plugin disable <mod>@claude-code-mods` instead: it keeps your settings.
+
 The mods write logs under `~/.claude/mods-logs/`. brain-dump keeps pasted attachments in
 `~/.claude/mods-logs/brain-dump-attachments/`; cache-clock keeps the attachments of a message it
 holds during compaction in `~/.claude/cache-clock-held/` (deleted after 7 days). On/off and hide

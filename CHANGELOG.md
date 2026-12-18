@@ -2,6 +2,11 @@
 
 All notable changes, per mod. Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## 2026-12-19 - docs
+
+- README: warns that `claude plugin marketplace remove` also deletes the mods' saved settings, and
+  points to `claude plugin disable` for switching a mod off.
+
 ## 2026-12-17 - first public release
 
 ### cache-clock 1.0.1
