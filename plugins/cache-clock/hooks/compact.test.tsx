@@ -150,6 +150,17 @@ for (const surface of SURFACES) {
     expect(logOf(w)).toMatch(/chat compacted \(new size 20k\)/)
   })
 
+  for (const reported of ['missing', 'zero'] as const) {
+    test(`[${surface}] a compaction that reports no size after (${reported}) takes the size from the app's usage`, MEDIUM, async ($, on) => {
+      const w = await coldChat($, on, surface, 210_000)
+      w.tokensAfterReported = reported
+      await $.prompt.submit(typed(MSG))
+      await w.clock.advance(1_000)
+      expect(w.compactions.length).toBe(1)
+      expect(logOf(w)).toMatch(/chat compacted \(new size 20k\)/)
+    })
+  }
+
   for (const mode of ['nothing', 'skip'] as const) {
     test(`[${surface}] a /compact that does not compact (${mode}) never sends the message as is`, MEDIUM, async ($, on) => {
       const w = await coldChat($, on, surface, 210_000)

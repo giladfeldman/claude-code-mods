@@ -73,6 +73,8 @@ export type World = {
   compactDelayMs: number
   /** The app's usage still reports the size from before the compaction (seen live 2026-12-18). */
   staleUsage: boolean
+  /** What the compaction reports as its size after: a number, nothing, or 0 (the mod then reads the app's usage). */
+  tokensAfterReported: 'number' | 'missing' | 'zero'
   compactCommands: string[]
   compactions: string[]
   /** The person's /compact comes back skipped by a hook. */
@@ -148,6 +150,7 @@ export async function setup($: $T, on: On, o: Options): Promise<World> {
     tokensAfterCompact: 20_000,
     compactDelayMs: 0,
     staleUsage: false,
+    tokensAfterReported: 'number',
     compactCommands: [],
     compactions: [],
     skipManual: false,
@@ -232,7 +235,8 @@ export async function setup($: $T, on: On, o: Options): Promise<World> {
     if (own && w.sessionCompact === 'skip') return { skip: 'a hook said no' }
     if (!own && w.skipManual) return { skip: 'a hook said no' }
     if (!w.staleUsage) w.tokens = w.tokensAfterCompact
-    return { messages: SUMMARY, tokensBefore: 0, tokensAfter: w.tokensAfterCompact } as never
+    const tokensAfter = w.tokensAfterReported === 'number' ? w.tokensAfterCompact : w.tokensAfterReported === 'zero' ? 0 : undefined
+    return { messages: SUMMARY, tokensBefore: 0, tokensAfter } as never
   })
   on('command.run', { command: 'compact' }, async (_, e) => {
     w.compactCommands.push(e.args)
