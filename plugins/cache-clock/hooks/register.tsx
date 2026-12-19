@@ -425,8 +425,11 @@ async function onCompacted($: $T, tokensAfter: number | undefined): Promise<void
   compactionsSeen++
   const now = await nowOf($)
   lastCompactionAt = now
-  const live = await liveTokens($)
-  clock = { ...clock, tokens: live ?? tokensAfter ?? clock.tokens }
+  // The compaction's own figure first: right after /compact the app's usage can still report the
+  // size from before it (seen live 2026-12-18: "new size 350k" for a chat that compacted to 31k).
+  const after = typeof tokensAfter === 'number' && tokensAfter > 0 ? tokensAfter : undefined
+  const live = after === undefined ? await liveTokens($) : null
+  clock = { ...clock, tokens: after ?? live ?? clock.tokens }
   await publish($, { clock: true })
   await log($, `chat compacted (new size ${L.kTokens(clock.tokens)})`)
   if (warm) await stopWarm($, 'the chat was compacted, so its old cache is gone', { byPerson: false, restart: 'It can start again after the next reply.' })
@@ -536,9 +539,13 @@ async function runCompaction($: $T, instructions: string, before: number): Promi
       }
     } catch (err) {
       await log($, `session compaction refused (${L.errText(err)}); running /compact`)
+      const seenBefore = compactionsSeen
       const outcome = await viaCommand($, instructions, before)
-      ok = outcome === 'compacted' || outcome === 'shrunk'
-      how = `/compact: ${outcome}`
+      // A compaction that finished after the wait ran out still counts (seen live 2026-12-18: a big
+      // chat on a busy machine took 5 min 16 s to 5 min 25 s and compacted).
+      const lateButDone = outcome === 'timeout' && compactionsSeen > seenBefore
+      ok = outcome === 'compacted' || outcome === 'shrunk' || lateButDone
+      how = lateButDone ? '/compact: compacted after the 5-minute wait' : `/compact: ${outcome}`
     }
     const text = run.held.join('\n\n')
     if (!ok) {

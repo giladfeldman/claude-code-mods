@@ -15,7 +15,7 @@
       "name": "cache-clock",
       "source": "./plugins/cache-clock",
       "description": "Counts down until the chat's prompt cache goes cold, keeps it warm on request or automatically, and compacts big cold chats before new work",
-      "version": "1.0.1"
+      "version": "1.0.2"
     },
     {
       "name": "auto-reconnect",

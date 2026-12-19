@@ -124,6 +124,32 @@ for (const surface of SURFACES) {
     expect(logOf(w)).toMatch(/held message sent/)
   })
 
+  test(`[${surface}] a /compact that runs past the 5-minute wait but compacts still sends the held message once`, MEDIUM, async ($, on) => {
+    // Seen live 2026-12-18: on a busy machine /compact of a 250k-350k chat took 5 min 16 s to 5 min 25 s,
+    // compacted, and cache-clock still reported a timeout and put the message back in the box.
+    const w = await coldChat($, on, surface, 210_000)
+    w.sessionCompact = 'refuse'
+    w.compactDelayMs = 6 * MIN
+    await $.prompt.submit(typed(MSG))
+    await w.clock.advance(6 * MIN + 2_000)
+    expect(w.compactions.length).toBe(2) // the refused session compaction, then /compact's
+    expect(w.submitted.map(s => s.text)).toEqual([MSG])
+    expect(w.filled).toEqual([])
+    expect(w.toasts.some(t => /was NOT sent/.test(t))).toBe(false)
+    expect(logOf(w)).not.toMatch(/compaction failed/)
+    expect(logOf(w)).toMatch(/held message sent \(1 message\)/)
+  })
+
+  test(`[${surface}] the size after a compaction comes from the compaction, not the app's stale usage`, MEDIUM, async ($, on) => {
+    // Seen live 2026-12-18: "chat compacted (new size 350k)" while the compaction reported 31k after.
+    const w = await coldChat($, on, surface, 210_000)
+    w.staleUsage = true
+    await $.prompt.submit(typed(MSG))
+    await w.clock.advance(1_000)
+    expect(w.compactions.length).toBe(1)
+    expect(logOf(w)).toMatch(/chat compacted \(new size 20k\)/)
+  })
+
   for (const mode of ['nothing', 'skip'] as const) {
     test(`[${surface}] a /compact that does not compact (${mode}) never sends the message as is`, MEDIUM, async ($, on) => {
       const w = await coldChat($, on, surface, 210_000)

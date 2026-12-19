@@ -2,7 +2,17 @@
 
 All notable changes, per mod. Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## 2026-12-19 - docs
+## 2026-12-19 - cache-clock 1.0.2 and docs
+
+### cache-clock 1.0.2
+- Fixed: when compacting a big cold chat took longer than the 5-minute wait (seen at 5 min 16 s to
+  5 min 25 s on a busy machine), cache-clock reported a failure and put your message back in the box
+  even though the chat had compacted. A compaction that finishes after the wait now counts, and the
+  held message is sent.
+- Fixed: the "chat compacted (new size ...)" log line and the countdown now take the size the
+  compaction reports; the app's own reading can still show the size from before the compaction.
+
+### Docs
 
 - README: warns that `claude plugin marketplace remove` also deletes the mods' saved settings, and
   points to `claude plugin disable` for switching a mod off.

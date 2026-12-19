@@ -69,6 +69,10 @@ export type World = {
   compactCommand: 'compacts' | 'nothing' | 'skip'
   /** Tokens after a compaction. */
   tokensAfterCompact: number
+  /** How long the `/compact` command runs before it compacts (a big chat on a busy machine: minutes). */
+  compactDelayMs: number
+  /** The app's usage still reports the size from before the compaction (seen live 2026-12-18). */
+  staleUsage: boolean
   compactCommands: string[]
   compactions: string[]
   /** The person's /compact comes back skipped by a hook. */
@@ -142,6 +146,8 @@ export async function setup($: $T, on: On, o: Options): Promise<World> {
     sessionCompact: 'ok',
     compactCommand: 'compacts',
     tokensAfterCompact: 20_000,
+    compactDelayMs: 0,
+    staleUsage: false,
     compactCommands: [],
     compactions: [],
     skipManual: false,
@@ -225,11 +231,12 @@ export async function setup($: $T, on: On, o: Options): Promise<World> {
     if (own && w.sessionCompact === 'refuse') throw new Error('compaction is not available in this app')
     if (own && w.sessionCompact === 'skip') return { skip: 'a hook said no' }
     if (!own && w.skipManual) return { skip: 'a hook said no' }
-    w.tokens = w.tokensAfterCompact
+    if (!w.staleUsage) w.tokens = w.tokensAfterCompact
     return { messages: SUMMARY, tokensBefore: 0, tokensAfter: w.tokensAfterCompact } as never
   })
   on('command.run', { command: 'compact' }, async (_, e) => {
     w.compactCommands.push(e.args)
+    if (w.compactDelayMs > 0) await clock.sleep(w.compactDelayMs)
     if (w.compactCommand === 'compacts') await $.session.compact({ trigger: 'manual', messages: SUMMARY } as never)
     if (w.compactCommand === 'skip') {
       // a hook skips it: the engine raises the compaction and it comes back skipped
