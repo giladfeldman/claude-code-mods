@@ -309,7 +309,7 @@ test('a /compact answer that says it failed is a failure; its success text is no
 })
 
 test('a kept message is read back whole or not at all', () => {
-  const h: L.Held = { savedAt: 5, phase: 'offer', items: [{ raw: 'see @a.md', files: ['x/1.png'] }, { raw: 'b', files: [] }], owner: 'me', beat: 7 }
+  const h: L.Held = { savedAt: 5, phase: 'offer', items: [{ raw: 'see @a.md', files: ['x/1.png'], seen: 2 }, { raw: 'b', files: [] }], owner: 'me', beat: 7 }
   expect(L.parseHeld(L.heldJson(h))).toEqual(h)
   // an older version's file: the note about attachments is part of the text
   expect(L.parseHeld('{"savedAt":5,"phase":"sending","held":["a\\n\\n[note]"],"raw":["a"]}')).toEqual({ savedAt: 5, phase: 'sending', items: [{ raw: 'a\n\n[note]', files: [] }], owner: '', beat: 0 })
@@ -322,4 +322,9 @@ test('files named with @ are found, addresses and people are not', () => {
   expect(L.heldText({ raw: 'see @report.md', files: [] })).toMatch(/^see @report\.md\n\n\[Not attached.*report\.md\]$/)
   expect(L.boxText({ raw: 'see @report.md', files: [] })).toBe('see @report.md')
   expect(L.heldText({ raw: 'plain', files: [] })).toBe('plain')
+})
+
+test('a message counts as said only where it is the message, not part of another one', () => {
+  expect(L.timesSaid(['yes', 'yes please', ' yes\n'], 'yes')).toBe(2)
+  expect(L.timesSaid(['before. please build the export page. after', 'x'], 'please build  the export page.')).toBe(1)
 })

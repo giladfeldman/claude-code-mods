@@ -397,6 +397,7 @@ export async function setup($: $T, on: On, o: Options): Promise<World> {
     return { text: '' }
   })
   on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('session.end', (_, e) => ({ sessionId: e.sessionId }) as never)
   on('command.register', (_, e) => ({ value: { command: e.name } }) as never)
   on('turn.start', (_, e) => ({ turnId: e.turnId }))
   on('turn.complete', (_, e) => ({ text: e.answer }))

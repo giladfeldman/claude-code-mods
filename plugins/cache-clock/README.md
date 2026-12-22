@@ -86,7 +86,7 @@ It never compacts:
 - a chat that is already compacted with no reply since;
 - based on a stale size: it uses the live context size.
 
-**Your message is never lost.** While it compacts, a line above the prompt shows the message it keeps and how long it
+**Your message is not lost.** It goes in once, or it comes back to you. While it compacts, a line above the prompt shows the message it keeps and how long it
 has been waiting. Messages you send meanwhile are added to it: they go in together, as one, in the order you sent them
 (the app holds them until the compaction ends, so cache-clock waits 4 seconds for them). A message sent twice goes in
 once. Two buttons under that line end the wait: "Put it back in the box" at any time, and "Send it now" while there is
@@ -167,8 +167,10 @@ force.
 ## What data leaves your machine
 
 Pings and compactions are ordinary requests made through your own Claude Code session, on your own account. The
-compact offer's new-task check also uses your session's model. Nothing else is sent anywhere: the logs and saved
-attachments stay in your home folder.
+compact offer's new-task check also uses your session's model: it sends the first 2,000 characters of your message. While
+a message waits for a lost connection, one very small Haiku request ("Reply with OK.", a few tokens) goes out after 5, 10
+and 20 seconds, then every 30 seconds, and every 5 minutes after half an hour, for at most 12 hours. Nothing else is sent
+anywhere: the logs, kept messages and saved attachments stay in your home folder.
 
 ## Requirements
 

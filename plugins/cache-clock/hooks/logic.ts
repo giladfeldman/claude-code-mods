@@ -513,7 +513,12 @@ export function netDelay(attempt: number, elapsedMs: number): number {
 // ---------------------------------------------------------------- held messages on disk
 
 /** One message that waits: the person's words, and where its attachments were saved. */
-export type HeldItem = { raw: string; files: string[] }
+export type HeldItem = {
+  raw: string
+  files: string[]
+  /** How often it stood in the chat right before it was handed over; only then is it known whether it went in. */
+  seen?: number
+}
 
 /**
  * What the file of a waiting message holds. `waiting`: not handed over yet, so it can still be sent. `sending`: it was
@@ -523,7 +528,7 @@ export type HeldItem = { raw: string; files: string[] }
 export type Held = { savedAt: number; phase: 'waiting' | 'sending' | 'offer'; items: HeldItem[]; owner: string; beat: number }
 
 export function heldJson(h: Held): string {
-  return `${JSON.stringify({ savedAt: h.savedAt, phase: h.phase, held: h.items.map(heldText), raw: h.items.map(i => i.raw), files: h.items.map(i => i.files), owner: h.owner, beat: h.beat })}\n`
+  return `${JSON.stringify({ savedAt: h.savedAt, phase: h.phase, held: h.items.map(heldText), raw: h.items.map(i => i.raw), files: h.items.map(i => i.files), seen: h.items.map(i => i.seen ?? null), owner: h.owner, beat: h.beat })}\n`
 }
 
 /** The saved messages, or null when the file is broken or empty. */
@@ -531,20 +536,30 @@ export function parseHeld(json: string): Held | null {
   try {
     const d = JSON.parse(json) as Record<string, unknown>
     const texts = (v: unknown): v is string[] => Array.isArray(v) && v.every(x => typeof x === 'string')
-    const { held, raw, files, phase } = d
+    const { held, raw, files, seen, phase } = d
+    const seenOf = (i: number) => {
+      const n: unknown = Array.isArray(seen) ? seen[i] : undefined
+      return typeof n === 'number' ? { seen: n } : {}
+    }
     if (typeof d.savedAt !== 'number' || !texts(held) || !held.length || !texts(raw) || raw.length !== held.length) return null
     // A file with no list of attachments names them in the text itself.
     const isNew = Array.isArray(files) && files.length === raw.length && files.every(texts)
     return {
       savedAt: d.savedAt,
       phase: phase === 'sending' || phase === 'offer' ? phase : 'waiting',
-      items: isNew ? raw.map((t, i) => ({ raw: t, files: (files as string[][])[i]! })) : held.map(t => ({ raw: t, files: [] })),
+      items: isNew ? raw.map((t, i) => ({ raw: t, files: (files as string[][])[i]!, ...seenOf(i) })) : held.map(t => ({ raw: t, files: [] })),
       owner: typeof d.owner === 'string' ? d.owner : '',
       beat: typeof d.beat === 'number' ? d.beat : 0,
     }
   } catch {
     return null
   }
+}
+
+/** How many of the chat's messages hold this text; a short one must be the whole message, as "yes" is in many. */
+export function timesSaid(said: readonly string[], text: string): number {
+  const want = collapse(text)
+  return said.map(collapse).filter(t => (want.length < 20 ? t === want : t.includes(want))).length
 }
 
 /** The files a message names with @. The app attaches those only to a message the person sends. */

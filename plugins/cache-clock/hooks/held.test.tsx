@@ -257,12 +257,114 @@ for (const surface of SURFACES) {
     expect(texts(w)[0]).toMatch(/^summarise @notes\/report\.md for me please\n\n\[Not attached.*notes\/report\.md\]$/)
   })
 
+  test(`[${surface}] deciding about the first takes longer than the second waits: neither is lost`, MEDIUM, async ($, on) => {
+    const w = await coldChat($, on, surface)
+    w.scanDelayMs = 8_000
+    const one = $.prompt.submit(typed(MSG))
+    await w.clock.advance(500)
+    const two = $.prompt.submit(typed(LATE))
+    await w.clock.advance(500)
+    const three = $.prompt.submit(typed(NEXT))
+    await w.clock.advance(2 * MIN)
+    await Promise.all([one, two, three])
+    await w.clock.advance(MIN)
+    expect(texts(w).join('\n\n').split('\n\n').sort()).toEqual([LATE, MSG, NEXT].sort())
+    expect(w.compactCommands.length).toBe(1)
+    expect(kept(w)).toEqual([])
+  })
+
+  test(`[${surface}] /clear while the question about a message is open, then "compact": not into the new chat`, MEDIUM, async ($, on) => {
+    const w = await setup($, on, { surface, ttl: '5m', tokens: 120_000 })
+    await reply($, w)
+    await w.clock.advance(6 * MIN)
+    w.askDelayMs = MIN
+    w.answers = ['Compact first, then send']
+    const one = $.prompt.submit(typed(MSG))
+    await w.clock.advance(20_000)
+    w.sid = OTHER
+    await w.clock.advance(3 * MIN)
+    await one
+    expect(texts(w)).toEqual([])
+    expect(w.compactions).toEqual([])
+    expect(w.box).toBe(MSG)
+  })
+
+  test(`[${surface}] /clear while the app keeps refusing the message: back in the box`, MEDIUM, async ($, on) => {
+    const w = await coldChat($, on, surface)
+    w.refuseTimes = 1
+    await $.prompt.submit(typed(MSG))
+    await w.clock.advance(5_200) // refused once; the next try is due
+    expect(logText(w)).toMatch(/refused the message/)
+    w.sid = OTHER
+    await w.clock.advance(MIN)
+    expect(texts(w)).toEqual([])
+    expect(w.box).toBe(MSG)
+    expect(kept(w)).toEqual([])
+  })
+
+  test(`[${surface}] kept without a box, another chat, and back: offered then`, MEDIUM, async ($, on) => {
+    const w = await coldChat($, on, surface)
+    w.refuseOwnSubmit = 'busy'
+    w.boxGone = true
+    await $.prompt.submit(typed(MSG))
+    await w.clock.advance(20_000)
+    w.sid = OTHER
+    await w.clock.advance(MIN)
+    w.boxGone = false
+    await w.clock.advance(MIN)
+    expect(w.box).toBe('') // it belongs to the other chat
+    w.sid = SID
+    await w.clock.advance(MIN)
+    expect(w.box).toBe(MSG)
+    expect(kept(w)).toEqual([])
+    await $.prompt.submit(typed(MSG)) // and Enter sends it, without a second hold
+    expect(texts(w)).toEqual([MSG])
+  })
+
+  test(`[${surface}] the same message again after the app has not confirmed the first: once`, LONG, async ($, on) => {
+    const w = await coldChat($, on, surface)
+    w.submitDelayMs = 3 * MIN
+    await $.prompt.submit(typed(MSG))
+    await w.clock.advance(MIN)
+    expect(drop(await $.prompt.submit(typed(MSG)))).toMatch(/handed over already/)
+    await w.clock.advance(5 * MIN)
+    expect(texts(w)).toEqual([MSG])
+    expect(drop(await $.prompt.submit(typed(MSG)))).toBeUndefined() // later it is a new message
+  })
+
+  test(`[${surface}] the mod is turned off while a message waits: the message comes back`, MEDIUM, async ($, on) => {
+    const w = await coldChat($, on, surface)
+    w.compactDelayMs = 2 * MIN
+    await $.prompt.submit(typed(MSG))
+    await w.clock.advance(10_000)
+    await $.session.end({ reason: 'unload', sessionId: SID, resume: { id: SID } } as never)
+    expect(w.box).toBe(MSG)
+    expect(kept(w)).toEqual([])
+    await w.clock.advance(5 * MIN)
+    expect(texts(w)).toEqual([])
+  })
+
+  test(`[${surface}] another program has taken the message over meanwhile: this one does not send it as well`, MEDIUM, async ($, on) => {
+    const w = await coldChat($, on, surface)
+    w.compactDelayMs = MIN
+    await $.prompt.submit(typed(MSG))
+    await w.clock.advance(20_000)
+    const path = kept(w)[0]!.path
+    w.files.set(path, w.files.get(path)!.replace(/"owner":"[^"]*"/, '"owner":"other"'))
+    await w.clock.advance(3 * MIN)
+    expect(texts(w)).toEqual([])
+    expect(kept(w).map(k => k.owner)).toEqual(['other'])
+    expect(drop(await $.prompt.submit(typed(NEXT)))).toBeUndefined()
+  })
+
   // ---- after a restart
 
   for (const [name, o, rows, want] of [
     ['half sent, and not in the chat', { phase: 'sending' }, [], { sent: [], box: MSG }],
-    ['half sent, and it is in the chat', { phase: 'sending' }, [{ role: 'user', text: MSG }], { sent: [], box: '' }],
-    ['waiting, but it is in the chat', {}, [{ role: 'user', text: MSG }], { sent: [], box: '' }],
+    ['half sent, and it is in the chat', { phase: 'sending', seen: [0] }, [{ role: 'user', text: MSG }], { sent: [], box: '' }],
+    ['half sent, and only an older copy is in the chat', { phase: 'sending', seen: [1] }, [{ role: 'user', text: MSG }], { sent: [], box: MSG }],
+    ['two half sent, one of them is in the chat', { phase: 'sending', held: [MSG, LATE], raw: [MSG, LATE], files: [[], []], seen: [0, null] }, [{ role: 'user', text: MSG }], { sent: [], box: LATE }],
+    ['waiting, and an older copy is in the chat', {}, [{ role: 'user', text: MSG }], { sent: [MSG], box: '' }],
     ['offered before', { phase: 'offer' }, [], { sent: [], box: MSG }],
     ['waiting', {}, [], { sent: [MSG], box: '' }],
     ['kept by an older version', { files: undefined, owner: undefined, beat: undefined }, [], { sent: [MSG], box: '' }],
@@ -318,6 +420,40 @@ for (const surface of SURFACES) {
     expect(texts(w)).toEqual([])
     await w.clock.advance(MIN) // no sign of life any more
     expect(texts(w)).toEqual([MSG])
+  })
+
+  test(`[${surface}] a still fresh kept message, and a new one typed first: the old one is offered in the end`, LONG, async ($, on) => {
+    const w = await setup($, on, { surface, ttl: '5m', tokens: 210_000, files: { [HELD]: file({ owner: 'gone', beat: T0 - 1_000 }) }, lastAssistantTs: iso(T0 - 20 * MIN) })
+    w.compactDelayMs = 2 * MIN
+    w.sessionCompact = 'refuse'
+    await $.prompt.submit(typed(LATE))
+    await w.clock.advance(3 * MIN)
+    expect(texts(w)).toEqual([LATE])
+    w.lastAssistantTs = iso(w.clock.now())
+    await w.clock.advance(2 * MIN)
+    expect(texts(w)).toEqual([LATE])
+    expect(w.box).toBe(MSG)
+    expect(kept(w)).toEqual([])
+  })
+
+  test(`[${surface}] "Put it back in the box" right after a restart of a compacted chat is honoured`, MEDIUM, async ($, on) => {
+    const w = await setup($, on, { surface, ttl: '5m', tokens: 20_000, files: { [HELD]: file() }, lastAssistantTs: iso(T0 - 20 * MIN), lastBoundaryTs: iso(T0 - MIN) })
+    await w.clock.advance(1_000)
+    const ui = await $.ui.mount(band(surface))
+    await ui.press({ key: 'back' })
+    await w.clock.advance(20_000)
+    expect(texts(w)).toEqual([])
+    expect(w.box).toBe(MSG)
+  })
+
+  test(`[${surface}] several messages offered at once stand in the order they were written`, MEDIUM, async ($, on) => {
+    const w = await setup($, on, {
+      surface, ttl: '5m', tokens: 210_000, lastAssistantTs: iso(T0 - 20 * MIN),
+      files: { [HELD.replace('.json', '-9.json')]: file({ savedAt: T0 - 3 * MIN, phase: 'offer' }), [HELD.replace('.json', '-10.json')]: file({ held: [LATE], raw: [LATE], phase: 'offer' }) },
+    })
+    await w.clock.advance(20_000)
+    expect(w.box).toBe(`${MSG}\n\n${LATE}`)
+    expect(kept(w)).toEqual([])
   })
 
   test(`[${surface}] a kept message of another chat is never touched`, MEDIUM, async ($, on) => {

@@ -1,6 +1,8 @@
 import type { On } from 'claude-code'
 import { expect, mock, test, type TestBody } from 'claude-code/testing'
 
+import { isTransient } from './register'
+
 // Every way a drop, a slow answer, a restart or another mod can meet the retry loop, one test each.
 
 const MIN = 60_000
@@ -329,4 +331,29 @@ test('a slash command that starts no turn leaves the drop alone; one that starts
   await $.turn.start({ text: 'x', turnId: 't7' } as never)
   await w.go(10 * MIN)
   expect(w.submitted.filter(t => !t.startsWith('/')).length).toBe(1)
+})
+
+test('after /clear the first turn fails and the app does not say why: this chat is resumed all the same', LONG, async ($, on) => {
+  const w = await setup($, on)
+  w.sid = '99999999-3456-7890-abcd-ef1234567890'
+  await $.turn.start({ text: 'x', turnId: 't1' } as never)
+  await $.turn.complete({ answer: '', durationMs: 5, isAborted: false, turnId: 't1', reason: 'error' } as never)
+  await w.go(MIN)
+  expect(w.submitted.length).toBe(1)
+})
+
+test('the resumed turn fails while the app is still confirming the resume: tried again', LONG, async ($, on) => {
+  const w = await setup($, on)
+  w.submitMs = 20_000
+  await fail($)
+  await w.go(10_000)
+  await fail($)
+  await w.go(5 * MIN)
+  expect(w.submitted.length).toBe(2)
+})
+
+test('a usage limit is no network problem, whatever an older row of the chat says', () => {
+  expect(isTransient('rate_limit', undefined, BLOCKED)).toBe(false)
+  expect(isTransient('billing_error', undefined, '403 Forbidden')).toBe(false)
+  expect(isTransient('authentication_failed', undefined, '403 Forbidden')).toBe(true)
 })

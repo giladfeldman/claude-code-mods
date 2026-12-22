@@ -67,7 +67,7 @@ checks and resumes. Useful when reporting an issue.
 claude plugin test <this folder>
 ```
 
-30 tests: where the log goes, which errors count as network drops, the timing of the checks, and one test for each
+They cover where the log goes, which errors count as network drops, the timing of the checks, and one test for each
 way a drop, a slow or refused answer, a restart, your own message or another mod can meet the retry loop.
 
 ## Licence

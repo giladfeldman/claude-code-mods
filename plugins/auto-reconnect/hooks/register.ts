@@ -56,6 +56,7 @@ const PERMANENT = /too long|\blimit\b|credit|billing|invalid|not enough/i
  * and output-length stops never do. `message` is the error text the chat shows.
  */
 export function isTransient(error: string, details: string | undefined, message?: string): boolean {
+  if (/^(rate_limit|billing)/.test(error)) return false // the text can be an older row's
   if (BLOCKED_NETWORK.test(`${details ?? ''} ${message ?? ''}`)) return true
   if (error === 'server_error' || error === 'overloaded') return true
   if (error !== 'unknown') return false
@@ -116,7 +117,7 @@ export function pickHome(root: string, envHome: string | undefined): string {
 }
 let sid = ''
 /** The drop being waited out. A new object per drop, so an answer that comes late is told apart. */
-type Drop = { startedAt: number; attempt: number; timer?: { cancel: () => void } }
+type Drop = { startedAt: number; attempt: number; /** The resumed turn has failed while the app was still confirming it. */ failedAgain?: boolean; timer?: { cancel: () => void } }
 let drop: Drop | undefined
 let grace: { cancel: () => void } | undefined
 let lastResumeAt = 0
@@ -214,7 +215,10 @@ function schedule($: EngineInterface, d: Drop, ms: number) {
 
 /** Starts probing for a drop, unless one is already running or the resumes keep failing. */
 async function startDrop($: EngineInterface, label: string) {
-  if (drop) return
+  if (drop) {
+    if (drop.failedAgain === false) drop.failedAgain = true
+    return
+  }
   const d: Drop = { startedAt: 0, attempt: 0 }
   drop = d // before any wait, so two failures at once start one loop
   const now = await $.clock.now()
@@ -269,6 +273,7 @@ async function probe($: EngineInterface, d: Drop) {
   }
   void log($, `probe ${d.attempt} answered; resuming`)
   $.ui.status(undefined)
+  d.failedAgain = false
   for (let i = 0; ; i += 1) {
     lastResumeAt = await $.clock.now()
     if (drop !== d) return
@@ -291,6 +296,7 @@ async function probe($: EngineInterface, d: Drop) {
   }
   if (drop === d) drop = undefined
   void savePending($, undefined)
+  if ((d.failedAgain as boolean | undefined) && !drop) return startDrop($, 'the resumed turn failed at once')
   $.ui.toast('Connection is back. Resuming this session.')
 }
 
@@ -373,7 +379,8 @@ export const register: Register = on => {
           grace = $.clock.after(CLASSIFY_GRACE_MS, () => {
             grace = undefined
             if (lastFailure !== undefined) return // StopFailure arrived in time
-            void startDrop($, 'turn error with no StopFailure')
+            // The chat may be a new one: say so first, or the first check would take the drop for the old chat's.
+            void isOtherChat($).then(() => startDrop($, 'turn error with no StopFailure'))
           })
         }
       }
