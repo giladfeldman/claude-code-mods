@@ -143,6 +143,18 @@ for (const surface of SURFACES) {
     })
   }
 
+  test(`[${surface}] what the person typed while the brief was written stays, below it`, MEDIUM, async ($, on) => {
+    const w = await setup($, on, { surface, answers: ['Shape it'], replies: ['{"questions": []}', GOOD_BRIEF] })
+    w.box = `${LONG}\n\nhalf a new thought` // the app had put the message back as well
+    await $.prompt.submit(typed(LONG))
+    expect(w.box).toMatch(/^THE JOB/)
+    expect(w.box.endsWith('\n\nhalf a new thought')).toBe(true)
+    expect(w.box.split('half a new thought').length).toBe(2)
+    const brief = w.box
+    await w.clock.advance(5_000)
+    expect(w.box).toBe(brief)
+  })
+
   test(`[${surface}] a brief the person is editing, or has sent, is left alone`, MEDIUM, async ($, on) => {
     const w = await setup($, on, { surface, answers: ['Shape it'], replies: ['{"questions": []}', GOOD_BRIEF] })
     await $.prompt.submit(typed(LONG))

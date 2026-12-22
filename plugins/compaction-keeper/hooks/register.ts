@@ -106,7 +106,7 @@ function log($: $T, f: LogFields): Promise<void> {
         {
           read: () => readShared($, path),
           write: async (text, ifVersion) => (await $.fs.write(path, text, { ifVersion })).isSet,
-          sleep: ms => $.clock.sleep(ms),
+          sleep: ms => new Promise<void>(resolve => void $.clock.after(ms, () => resolve())), // a `$.clock.sleep` would spend the hook's own 10 seconds
         },
         old => appendLog(old, line),
       )

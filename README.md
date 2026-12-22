@@ -52,8 +52,9 @@ compaction-keeper's notice size). Installing again does not bring them back. If 
 switch a mod off, use `claude plugin disable <mod>@claude-code-mods` instead: it keeps your settings.
 
 The mods write logs under `~/.claude/mods-logs/`. brain-dump keeps pasted attachments in
-`~/.claude/mods-logs/brain-dump-attachments/`; cache-clock keeps the attachments of a message it
-holds during compaction in `~/.claude/cache-clock-held/` (deleted after 7 days). On/off and hide
+`~/.claude/mods-logs/brain-dump-attachments/`; cache-clock keeps a message it holds during
+compaction, with its attachments, in `~/.claude/cache-clock-held/` (the message until it is sent or back
+in the prompt box, at most 90 days; attachments 7 days). On/off and hide
 switches live in `~/.claude/mods/switches.json`. Uninstalling
 leaves these files; delete them by hand if you want them gone.
 

@@ -39,6 +39,11 @@ export const COMMAND_SAYS_MS = 3 * SEC
 export const TURN_SAYS_MS = 5 * SEC
 /** The longest wait for a /compact that is visibly still running. */
 export const COMPACT_MAX_MS = 20 * MIN
+/** How long a second message waits for the decision on the one before it (inside a hook's own 10 s). */
+export const DECIDE_WAIT_MS = 6 * SEC
+/** The kept file is touched this often while its message waits; untouched for the longer time, nobody has it. */
+export const BEAT_MS = 15 * SEC
+export const BEAT_STALE_MS = 40 * SEC
 /** Compactions tried for one held message when the connection keeps cutting them off. */
 export const COMPACT_TRIES = 3
 /** Waiting for the network: checks at 5, 10, 20, then every 30 s; every 5 minutes after half an hour. */
@@ -64,6 +69,8 @@ export const JOIN_WAIT_MS = 4_000
 export const JOIN_MAX_MS = 20_000
 export const SHRINK_RATIO = 0.6
 export const HELD_MAX_AGE_MS = 7 * 24 * HOUR
+/** A kept message (not only its attachments) stays longer: it was never sent. */
+export const HELD_TEXT_MAX_AGE_MS = 90 * 24 * HOUR
 export const WHY_MAX = 160
 export const LOG_KEEP = 200
 
@@ -391,7 +398,7 @@ export function applyLatePing(w: CacheClockWarm, c: CacheClockClock, outcome: Pi
 /** The lines above the prompt while a message waits for a compaction. */
 export function holdLines(h: CacheClockHold): { head: string; message: string; tip: string } {
   const what = h.phase === 'offline' ? 'No connection' : h.phase === 'sending' ? 'Sending your message' : 'Compacting this chat first'
-  const kept = h.phase === 'offline' ? 'your message is kept and goes in once the connection is back' : h.phase === 'sending' ? 'the chat is compacted' : 'your message is kept and goes in right after'
+  const kept = h.phase === 'offline' ? 'your message is kept and goes in once the connection is back' : h.phase === 'sending' ? 'it goes in now' : 'your message is kept and goes in right after'
   return {
     head: `${what} (${mmss(h.now - h.since)}): ${kept}.`,
     message: `Kept${h.count > 1 ? ` (${h.count} messages)` : ''}: "${h.text}"`,
@@ -468,13 +475,23 @@ export function evStop(sid: string, now: number, pings: number, why: string): Pi
 
 // ---------------------------------------------------------------- network failures
 
-const NOT_NETWORK = /\blimit\b|too long|not enough messages|credit|billing|api error 4(?!03|08)\d\d/i
+/**
+ * The network was refused before the API was reached (a VPN exit, a proxy, a region), in the app's words or as the
+ * status and kind of a request. Any other 403 is a real "no". The same line stands in auto-reconnect.
+ */
+export const BLOCKED_NETWORK = /request blocked before it reached|network this request came from isn.t allowed|403 forbidden|api.error 403 invalid_request/i
+const NOT_NETWORK = /\blimit\b|too long|not enough messages|credit|billing|api error:? ?4(?!08)\d\d/i
 const NETWORK =
-  /connection|network|ECONN|ENOTFOUND|EAI_AGAIN|ENETUNREACH|EHOSTUNREACH|ETIMEDOUT|EPIPE|socket|fetch failed|timed out|no answer within|overloaded|certificat|\bSSL\b|\bTLS\b|getaddrinfo|can't reach|internal server error|(?:HTTP|api error:?) ?(?:0|403|408|5\d\d)\b/i
+  /connection|network|ECONN|ENOTFOUND|EAI_AGAIN|ENETUNREACH|EHOSTUNREACH|ETIMEDOUT|EPIPE|socket|fetch failed|timed out|no answer within|overloaded|certificat|\bSSL\b|\bTLS\b|getaddrinfo|can't reach|internal server error|(?:HTTP|api error:?) ?(?:0|408|5\d\d)\b/i
 
 /** Whether an error text describes a failure that clears once the network or the service is back. */
 export function isNetworkFailure(text: string): boolean {
-  return NETWORK.test(text) && !NOT_NETWORK.test(text)
+  return BLOCKED_NETWORK.test(text) || (NETWORK.test(text) && !NOT_NETWORK.test(text))
+}
+
+/** An API failure as text; a dropped connection has no status and counts as 0. */
+export function apiError(status: number | null | undefined, kind: string | undefined): string {
+  return `api error ${status ?? 0}${kind ? ` ${kind}` : ''}`
 }
 
 /** Whether the person stopped the compaction themselves. */
@@ -495,18 +512,60 @@ export function netDelay(attempt: number, elapsedMs: number): number {
 
 // ---------------------------------------------------------------- held messages on disk
 
-export type Held = { savedAt: number; phase: 'waiting' | 'sending'; held: string[]; raw: string[] }
+/** One message that waits: the person's words, and where its attachments were saved. */
+export type HeldItem = { raw: string; files: string[] }
 
-/** The saved message, or null when the file is broken or empty. */
+/**
+ * What the file of a waiting message holds. `waiting`: not handed over yet, so it can still be sent. `sending`: it was
+ * being handed over, so it may have gone in. `offer`: only the person sends it. `owner` and `beat` say which running
+ * program has it. `held` (the texts as sent) is what versions before 1.1.0's release read.
+ */
+export type Held = { savedAt: number; phase: 'waiting' | 'sending' | 'offer'; items: HeldItem[]; owner: string; beat: number }
+
+export function heldJson(h: Held): string {
+  return `${JSON.stringify({ savedAt: h.savedAt, phase: h.phase, held: h.items.map(heldText), raw: h.items.map(i => i.raw), files: h.items.map(i => i.files), owner: h.owner, beat: h.beat })}\n`
+}
+
+/** The saved messages, or null when the file is broken or empty. */
 export function parseHeld(json: string): Held | null {
   try {
-    const d = JSON.parse(json) as Partial<Held>
-    const texts = (v: unknown): v is string[] => Array.isArray(v) && v.length > 0 && v.every(x => typeof x === 'string')
-    if (typeof d.savedAt !== 'number' || !texts(d.held) || !texts(d.raw)) return null
-    return { savedAt: d.savedAt, phase: d.phase === 'sending' ? 'sending' : 'waiting', held: d.held, raw: d.raw }
+    const d = JSON.parse(json) as Record<string, unknown>
+    const texts = (v: unknown): v is string[] => Array.isArray(v) && v.every(x => typeof x === 'string')
+    const { held, raw, files, phase } = d
+    if (typeof d.savedAt !== 'number' || !texts(held) || !held.length || !texts(raw) || raw.length !== held.length) return null
+    // A file with no list of attachments names them in the text itself.
+    const isNew = Array.isArray(files) && files.length === raw.length && files.every(texts)
+    return {
+      savedAt: d.savedAt,
+      phase: phase === 'sending' || phase === 'offer' ? phase : 'waiting',
+      items: isNew ? raw.map((t, i) => ({ raw: t, files: (files as string[][])[i]! })) : held.map(t => ({ raw: t, files: [] })),
+      owner: typeof d.owner === 'string' ? d.owner : '',
+      beat: typeof d.beat === 'number' ? d.beat : 0,
+    }
   } catch {
     return null
   }
+}
+
+/** The files a message names with @. The app attaches those only to a message the person sends. */
+export function mentions(text: string): string[] {
+  const out: string[] = []
+  for (const m of text.matchAll(/(?:^|\s)@(?:"([^"\n]+)"|([^\s"@]*[^\s"@.,;:!?)]))/g)) {
+    const name = m[1] ?? m[2] ?? ''
+    if (/[./\\]/.test(name) && !out.includes(name)) out.push(name)
+  }
+  return out
+}
+
+/** A waiting message as the mod sends it: with a note for what the app would have attached itself. */
+export function heldText(i: HeldItem): string {
+  const named = mentions(i.raw)
+  return boxText(i) + (named.length ? `\n\n[Not attached, because this message waited for a compaction. Files among these can be opened with the Read tool: ${named.join(', ')}]` : '')
+}
+
+/** A waiting message as it goes back in the prompt box: there the app handles an @file itself. */
+export function boxText(i: HeldItem): string {
+  return i.raw + heldNote(i.files)
 }
 
 // ---------------------------------------------------------------- compact-first

@@ -93,7 +93,7 @@ async function writeLog($: EngineInterface, line: string): Promise<void> {
       {
         read: () => readShared($, path),
         write: async (text, ifVersion) => (await $.fs.write(path, text, { ifVersion })).isSet,
-        sleep: ms => $.clock.sleep(ms),
+        sleep: ms => new Promise<void>(resolve => void $.clock.after(ms, () => resolve())),
       },
       old => `${[...(old ? old.trimEnd().split('\n').slice(-(LOG_KEEP_LINES - 1)) : []), entry].join('\n')}\n`,
     )
@@ -167,12 +167,16 @@ async function saveAttachments(
 
 /** The call's own answer, or a failure when it never settles: a lost connection must not hold the message. */
 async function within<T>($: EngineInterface, limitMs: number, call: Promise<T>): Promise<T> {
-  return Promise.race([
-    call,
-    $.clock.sleep(limitMs).then((): never => {
-      throw new Error('no answer from the model')
-    }),
-  ])
+  // A timer, so that it can be cancelled once the answer is there.
+  let timer: { cancel: () => void } | undefined
+  const limit = new Promise<never>((_, reject) => {
+    timer = $.clock.after(limitMs, () => reject(new Error('no answer from the model')))
+  })
+  try {
+    return await Promise.race([call, limit])
+  } finally {
+    timer?.cancel()
+  }
 }
 
 async function gapCheck($: EngineInterface, dump: string): Promise<GapQuestion[]> {
@@ -250,6 +254,16 @@ async function keepBrief($: EngineInterface, brief: string, typed: string): Prom
   }
 }
 
+/** What stands in the prompt box besides the message itself, which the app can put back there. */
+async function draftInBox($: EngineInterface, typed: string): Promise<string> {
+  try {
+    const box = (await $.prompt.read()).text.trim()
+    return box.split(typed.trim()).join('').trim()
+  } catch {
+    return ''
+  }
+}
+
 type Send = () => Promise<PromptSubmitResult>
 
 /** The whole shaping run, after the person said yes (or used the keyword). */
@@ -281,7 +295,9 @@ async function shape(
     const answers = await askGaps($, questions)
     $.ui.status('Brain dump: writing the brief')
     const brief = await writeBrief($, dump, answers)
-    const text = assemble(brief, dump, files)
+    // Shaping takes a while: what the person has typed meanwhile stays, below the brief.
+    const draft = await draftInBox($, e.text)
+    const text = [assemble(brief, dump, files), ...(draft ? [draft] : [])].join('\n\n')
 
     let filled
     try {

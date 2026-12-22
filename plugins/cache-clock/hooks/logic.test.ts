@@ -68,7 +68,7 @@ test('applyPing: success moves the clock forward only; failures retry and stop a
     f = r.warm
   }
   // A failure the network explains keeps trying, once a minute, for as long as the cache is still warm.
-  for (const error of ['api error 529', 'api error 403', 'api error 0', 'no answer within 2 minutes']) {
+  for (const error of ['api error 529', 'api error 403 invalid_request', 'api error 0', 'no answer within 2 minutes']) {
     const early = L.applyPing({ ...w, failures: 2 }, c, { kind: 'failed', error }, T + 50 * L.MIN)
     expect([error, early.stop, early.warm.retryAt]).toEqual([error, null, T + 51 * L.MIN])
     expect(L.applyPing({ ...w, failures: 9 }, c, { kind: 'failed', error }, T + 59 * L.MIN + 1).stop?.why).toMatch(/pings in a row failed/)
@@ -283,8 +283,11 @@ test('a network failure is told from one that waiting cannot fix', () => {
     'Error during compaction: API Error: Connection dropped (ECONNRESET). The response above may be incomplete.',
     'Error during compaction: API Error: Connection lost mid-response. The response above may be incomplete.',
     "API Error: Request blocked before it reached Anthropic's API (HTTP 403) · the network this request came from isn't allowed",
-    'api error 403',
-    'api error 0',
+    'API Error: 400 Request blocked before it reached Anthropic',
+    'Error during compaction: API Error: 403 Forbidden',
+    L.apiError(403, 'invalid_request'),
+    L.apiError(null, 'server_error'),
+    L.apiError(undefined, undefined),
     'api error 529',
     'no answer within 2 minutes',
     'unable to verify the first certificate',
@@ -292,7 +295,7 @@ test('a network failure is told from one that waiting cannot fix', () => {
   ]) {
     expect([t, L.isNetworkFailure(t), L.isCancelled(t)]).toEqual([t, true, false])
   }
-  for (const t of ['api error 429', 'api error 400', 'prompt is too long', "You've hit your usage limit", 'Not enough messages to compact.', 'timeout', '']) {
+  for (const t of ['api error 429', 'api error 400', L.apiError(403, 'permission_error'), 'API Error: 403 {"type":"permission_error"}', 'prompt is too long', "You've hit your usage limit", 'Not enough messages to compact.', 'timeout', '']) {
     expect([t, L.isNetworkFailure(t)]).toEqual([t, false])
   }
   expect(L.isCancelled('Compaction canceled.')).toBe(true)
@@ -306,7 +309,17 @@ test('a /compact answer that says it failed is a failure; its success text is no
 })
 
 test('a kept message is read back whole or not at all', () => {
-  const h = { savedAt: 5, phase: 'sending' as const, held: ['a'], raw: ['a'] }
-  expect(L.parseHeld(JSON.stringify(h))).toEqual(h)
+  const h: L.Held = { savedAt: 5, phase: 'offer', items: [{ raw: 'see @a.md', files: ['x/1.png'] }, { raw: 'b', files: [] }], owner: 'me', beat: 7 }
+  expect(L.parseHeld(L.heldJson(h))).toEqual(h)
+  // an older version's file: the note about attachments is part of the text
+  expect(L.parseHeld('{"savedAt":5,"phase":"sending","held":["a\\n\\n[note]"],"raw":["a"]}')).toEqual({ savedAt: 5, phase: 'sending', items: [{ raw: 'a\n\n[note]', files: [] }], owner: '', beat: 0 })
   for (const bad of ['', '{half', 'null', '{}', '{"savedAt":5,"held":[],"raw":[]}', '{"savedAt":5,"held":[1],"raw":["a"]}']) expect(L.parseHeld(bad)).toBe(null)
+})
+
+test('files named with @ are found, addresses and people are not', () => {
+  expect(L.mentions('summarise @report.md and @"my notes/a b.md", then (@x.py) @src/main.ts.')).toEqual(['report.md', 'my notes/a b.md', 'src/main.ts'])
+  expect(L.mentions('mail me@example.com, ask @anna or @team')).toEqual([])
+  expect(L.heldText({ raw: 'see @report.md', files: [] })).toMatch(/^see @report\.md\n\n\[Not attached.*report\.md\]$/)
+  expect(L.boxText({ raw: 'see @report.md', files: [] })).toBe('see @report.md')
+  expect(L.heldText({ raw: 'plain', files: [] })).toBe('plain')
 })

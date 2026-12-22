@@ -1,6 +1,6 @@
 import { expect, test } from 'claude-code/testing'
 
-import { band, HELD, LONG, MIN, logText, reply, setup, SURFACES, typed, MEDIUM } from './testkit'
+import { LONG, MEDIUM, MIN, SURFACES, band, kept, logText, reply, setup, typed } from './testkit'
 
 // A second message typed while the chat compacts. The app holds it and lets it go just as the
 // compaction ends, so it reaches the mod at any of the moments below. Whatever the moment, it must be
@@ -29,7 +29,7 @@ for (const surface of SURFACES) {
     expect(drop(r)).toBeUndefined()
     await w.clock.advance(MIN)
     expect(w.submitted).toEqual([{ text: `${MSG}\n\n${LATE}`, origin: 'composer', attachments: 1 }])
-    expect(w.files.has(HELD)).toBe(false)
+    expect(kept(w)).toEqual([])
     expect(logText(w)).toMatch(/held message sent together with one typed meanwhile \(2 messages\)/)
     // and the next message is an ordinary one again
     await $.prompt.submit(typed('thanks'))
@@ -64,7 +64,7 @@ for (const surface of SURFACES) {
     w.refusePerson = ''
     await w.clock.advance(MIN)
     expect(w.submitted.map(s => s.text)).toEqual([MSG])
-    expect(w.files.has(HELD)).toBe(false)
+    expect(kept(w)).toEqual([])
   })
 
   test(`[${surface}] the same message sent again while it waits goes in once`, MEDIUM, async ($, on) => {

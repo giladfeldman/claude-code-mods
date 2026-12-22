@@ -281,3 +281,52 @@ test('another chat starts in the same window (/clear): the old drop is not resum
   await w.go(10 * MIN)
   expect(w.submitted).toEqual([])
 })
+
+for (const [name, at] of [
+  ['while it waits', MIN],
+  ['while the resume is refused and tried again', 7_000],
+] as const) {
+  test(`/clear ${name}, with no session.start for it: "continue" does not go into the new chat`, LONG, async ($, on) => {
+    const w = await setup($, on)
+    if (at === MIN) w.downUntil = T0 + 5 * MIN
+    else w.refuse = 1
+    await fail($)
+    await w.go(at === MIN ? MIN : 5_500)
+    w.sid = '99999999-3456-7890-abcd-ef1234567890'
+    await w.go(10 * MIN)
+    expect(w.submitted).toEqual([])
+    expect(w.files.has(PENDING)).toBe(false)
+    expect(w.statuses.at(-1)).toBeUndefined()
+    await fail($) // a drop in the new chat is its own
+    await w.go(MIN)
+    expect(w.submitted.length).toBe(1)
+  })
+}
+
+test('the person types while the resume is being handed over and refused: no second try behind their message', LONG, async ($, on) => {
+  const w = await setup($, on)
+  w.refuse = 1
+  w.submitMs = 3_000
+  await fail($)
+  await w.go(6_000)
+  await $.prompt.submit({ text: 'stop, do this instead', origin: { kind: 'composer' }, wait: false } as never)
+  await w.go(5 * MIN)
+  expect(w.submitted).toEqual(['stop, do this instead'])
+})
+
+test('a slash command that starts no turn leaves the drop alone; one that starts a turn takes over', LONG, async ($, on) => {
+  const w = await setup($, on)
+  w.downUntil = T0 + 2 * MIN
+  await fail($)
+  const command = (name: string) => $.prompt.submit({ text: `/${name}`, command: { name, args: '' }, origin: { kind: 'composer' }, wait: false } as never)
+  await command('keepwarm')
+  await w.go(4 * MIN)
+  expect(w.submitted.filter(t => !t.startsWith('/')).length).toBe(1)
+  await w.go(5 * MIN)
+  w.downUntil = w.clock.now() + 2 * MIN
+  await fail($)
+  await command('review')
+  await $.turn.start({ text: 'x', turnId: 't7' } as never)
+  await w.go(10 * MIN)
+  expect(w.submitted.filter(t => !t.startsWith('/')).length).toBe(1)
+})

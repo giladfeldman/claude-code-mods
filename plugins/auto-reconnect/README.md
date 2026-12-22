@@ -23,7 +23,8 @@ It **never** acts on:
 - a `/compact` that fails: nothing was being worked on, so there is nothing to continue.
 
 It stops:
-- as soon as you send your own message;
+- as soon as you send your own message or run a command that starts a turn;
+- when another chat is opened in the same window (`/clear`, `/resume`);
 - after 12 hours without the API answering (with a notice);
 - when resumes keep failing: after 3 that each fail again within 3 minutes it waits 10 minutes between tries, and
   after 3 of those it gives up (with a notice), so it can never loop.

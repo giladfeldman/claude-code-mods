@@ -89,8 +89,9 @@ It never compacts:
 **Your message is never lost.** While it compacts, a line above the prompt shows the message it keeps and how long it
 has been waiting. Messages you send meanwhile are added to it: they go in together, as one, in the order you sent them
 (the app holds them until the compaction ends, so cache-clock waits 4 seconds for them). A message sent twice goes in
-once. A copy stays in `~/.claude/cache-clock-held/<session id>.json` until they are sent. What happens when something
-goes wrong:
+once. Two buttons under that line end the wait: "Put it back in the box" at any time, and "Send it now" while there is
+no connection. A copy stays in `~/.claude/cache-clock-held/` until the messages are in the chat. A slash command you type
+meanwhile cannot be held: it goes ahead, with a notice. What happens when something goes wrong:
 
 | What went wrong | What the mod does |
 | --- | --- |
@@ -99,14 +100,21 @@ goes wrong:
 | You stop the compaction yourself | Puts your message back in the prompt box, above anything you have typed since. |
 | No connection for 12 hours | Puts your message back in the prompt box. |
 | Claude Code refuses the message | Tries twice more, then puts it back in the box. |
-| The prompt box cannot be filled (a chat that is not on screen) | Keeps the message on disk and tries again when the chat is next opened. |
+| You open another chat in the same window (`/clear`, `/resume`) while it waits | Never sends it into the other chat. Puts it in the prompt box, with a notice. |
+| The prompt box cannot be filled (a chat that is not on screen) | Keeps the message on disk and puts it in the box as soon as the chat shows one, also after a restart. |
+| Two Claude Code programs have the same chat open | Only one of them sends the message. |
 | Claude Code is closed, or the mod reloads, while it compacts | When the chat is next opened, carries on: compacts if that was not done, and sends. |
-| It was closed just as the message was being sent, the message is over 12 hours old, or the chat has gone on since | Puts the message in the prompt box and leaves it to you, so nothing is sent twice. |
+| It was closed just as the message was being sent, the message is over 12 hours old, the chat has gone on since, or the mod has been switched off | Puts the message in the prompt box and leaves it to you, so nothing is sent twice. |
+
+After a message has gone back to the box, pressing Enter sends it without compacting again.
 
 **Attachments:** before holding a message, every image or file attached to it is saved whole to
 `~/.claude/cache-clock-held/`, and the message gets a note listing the saved paths. Files older than 7 days are
 deleted. If any attachment cannot be read or saved, nothing is compacted and the message is sent as is, with its
 attachments.
+
+**Files named with `@`:** the app attaches those only to a message you send yourself. When cache-clock sends the message
+for you, it adds a line that names them, so that Claude opens them.
 
 ## Install
 

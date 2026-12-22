@@ -1,6 +1,6 @@
 import { expect, test } from 'claude-code/testing'
 
-import { HELD, HOUR, LONG, MEDIUM, MIN, T0, cmd, failFork, logText, okFork, reply, setup, SURFACES, typed } from './testkit'
+import { HELD, HOUR, LONG, MEDIUM, MIN, SURFACES, T0, cmd, failFork, kept, logText, okFork, reply, setup, typed } from './testkit'
 
 // What a dropped connection, a closed app or a refusing app can do to a held message, one test per way.
 // The rule for all of them: the message goes in once, or the person sees it in the box, or it stays on disk
@@ -30,12 +30,12 @@ for (const surface of SURFACES) {
     expect(w.statuses.some(s => /Connection lost\. Your message is kept/.test(s ?? ''))).toBe(true) // at once, not after 5 minutes
     await w.clock.advance(MIN)
     expect(w.submitted).toEqual([])
-    expect(w.files.has(HELD)).toBe(true)
+    expect(kept(w).length).toBe(1)
     await w.clock.advance(2 * MIN)
     expect(w.compactCommands.length).toBe(2)
     expect(w.submitted.map(s => s.text)).toEqual([MSG])
     expect(w.statuses.at(-1)).toBeUndefined()
-    expect(w.files.has(HELD)).toBe(false)
+    expect(kept(w)).toEqual([])
     expect(w.filled).toEqual([])
   })
 
@@ -117,7 +117,9 @@ for (const surface of SURFACES) {
     await w.clock.advance(MIN)
     expect(w.submitted).toEqual([])
     expect(w.box).toBe(`${MSG}\n\na draft I am typing`)
-    expect(w.files.has(HELD)).toBe(false)
+    expect(kept(w)).toEqual([])
+    await $.prompt.submit(typed(MSG)) // "press Enter to send it" is true: it is not held a second time
+    expect(w.submitted.map(s => s.text)).toEqual([MSG])
   })
 
   test(`[${surface}] the app refuses the message twice: the third try goes in`, MEDIUM, async ($, on) => {
@@ -135,9 +137,9 @@ for (const surface of SURFACES) {
     w.boxGone = true
     await $.prompt.submit(typed(MSG))
     await w.clock.advance(20_000)
-    expect(JSON.parse(w.files.get(HELD)!)).toMatchObject({ phase: 'waiting', held: [MSG] })
+    expect(kept(w)).toMatchObject([{ phase: 'offer', held: [MSG] }])
     expect(w.toasts.some(t => /back in the prompt box/.test(t))).toBe(false)
-    expect(w.toasts.some(t => /It is kept and is tried again/.test(t))).toBe(true)
+    expect(w.toasts.some(t => /is offered to you again/.test(t))).toBe(true)
   })
 
   test(`[${surface}] app closed while compacting: the next start compacts and sends`, MEDIUM, async ($, on) => {
@@ -145,7 +147,7 @@ for (const surface of SURFACES) {
     await w.clock.advance(10_000)
     expect(w.compactions.length).toBe(1)
     expect(w.submitted.map(s => s.text)).toEqual([MSG])
-    expect(w.files.has(HELD)).toBe(false)
+    expect(kept(w)).toEqual([])
   })
 
   test(`[${surface}] app closed after the compaction: the next start only sends`, MEDIUM, async ($, on) => {
@@ -172,7 +174,7 @@ for (const surface of SURFACES) {
   test(`[${surface}] a broken kept file is removed and stops nothing`, MEDIUM, async ($, on) => {
     const w = await setup($, on, { surface, files: { [HELD]: '{half' } })
     await w.clock.advance(10_000)
-    expect(w.files.has(HELD)).toBe(false)
+    expect(kept(w)).toEqual([])
     expect(w.submitted).toEqual([])
     expect(w.filled).toEqual([])
   })
@@ -192,7 +194,7 @@ for (const surface of SURFACES) {
     const w = await setup($, on, { surface, ttl: '1h' })
     await reply($, w)
     let downTo = 0
-    w.forkImpl = () => (w.clock.now() < downTo ? { ...failFork, status: 403 } as never : okFork(w.tokens))
+    w.forkImpl = () => (w.clock.now() < downTo ? { ...failFork, status: 403, error: 'invalid_request' } as never : okFork(w.tokens))
     await cmd($, 'keepwarm', 'auto')
     downTo = T0 + 57 * MIN
     await w.clock.advance(59 * MIN)

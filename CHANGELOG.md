@@ -24,6 +24,22 @@ All notable changes, per mod. Format: [Keep a Changelog](https://keepachangelog.
   every silence that could be traced (18 of 18). It now goes on while a tool is open.
 - Fixed: a ping that answered after its 2-minute limit was counted as failed and sent again at once.
 - Fixed: a turn that you had not started (a background task that ends) was taken for a keep-warm ping when one was out.
+- Fixed: after `/clear` or `/resume` in the same window, a held message could be sent into the other chat. It now goes back
+  in the prompt box, with a notice. The countdown and keep warm of the old chat end as well.
+- Fixed: two messages sent within a second or two, before it was decided whether to compact: the first could be lost and the
+  second sent twice.
+- Fixed: a message kept for lack of a prompt box was written over by the next held one. Each now has its own file, and is
+  offered again as soon as there is a box.
+- Fixed: a message half handed over when the app closed could be sent a second time later; one that is already in the chat is
+  recognised. A chat that cannot be read, or a switched-off mod, now means "offer it back", not "send it".
+- Fixed: a message sent while an earlier one was being handed over, or typed over a running turn, could pass it.
+- Fixed: a compaction that ended late could leave the next one waiting without end.
+- Added: buttons "Put it back in the box" and "Send it now" on a waiting message. After you take a message back or stop a
+  compaction, Enter sends it without compacting again.
+- Added: a held message that names files with `@` gets a line that says so, as the app does not attach them then.
+- Fixed: a short draft that was also part of the held message was wiped from the prompt box.
+- Fixed: keep warm still stopped after 3 pings when the connection was gone altogether. A 403 that is a real "no" is no longer
+  taken for a network problem.
 - Fixed: when the app never confirmed the held message (it can join two waiting messages into one turn), cache-clock
   went on treating the chat as compacting and dropped later messages. It now stops after 30 s.
 - Fixed: the "does this start a new task?" check could hold your message for as long as the connection was down. It now
@@ -46,12 +62,15 @@ All notable changes, per mod. Format: [Keep a Changelog](https://keepachangelog.
   keep failing lead to a 10-minute pause before the mod gives up.
 - Added: a drop that was being waited out when Claude Code closed is picked up again within 2 hours.
 - Fixed: a check that never answered ended the checking; a refused resume was not tried again; a message you sent in the
-  first 3 seconds did not stop it; a late answer could still say "Resuming" after you had typed.
+  first 3 seconds did not stop it, nor did one sent while the resume was being handed over; a late answer could still say
+  "Resuming" after you had typed.
+- Fixed: after `/clear` during a drop, "continue" was sent into the new chat.
+- Fixed: a command that starts no turn, such as `/keepwarm`, ended the waiting, and the chat stayed stopped.
 - Fixed: a `/compact` cut off by the connection was followed by a stray "continue".
 
 ### brain-dump 1.0.2
 - Fixed: when the app put your original message back over the finished brief, the brief was gone from the prompt box. It
-  is now restored, unless you have started editing.
+  is now restored, unless you have started editing. What you type while the brief is being written stays, below it.
 - Fixed: a model call that never answered held your message for good; it is now sent as you typed it.
 - Fixed: an attachment that came back empty or in pieces without data could be saved broken; your message is now sent
   as is, with its attachments.

@@ -43,9 +43,9 @@ const NETWORK_DETAIL =
 /**
  * The network was refused before the API was reached (a VPN exit, a proxy, a region): the app reports
  * this as invalid_request, or as authentication_failed when the refusing page is a plain 403.
- * Seen in 60 of 61 failed turns the mod had left alone up to 2026-12-22.
+ * Seen in 60 of 61 failed turns the mod had left alone up to 2026-12-22. The same line stands in cache-clock.
  */
-const BLOCKED_NETWORK = /request blocked before it reached|network this request came from isn.t allowed|403 forbidden/i
+export const BLOCKED_NETWORK = /request blocked before it reached|network this request came from isn.t allowed|403 forbidden|api.error 403 invalid_request/i
 const PERMANENT = /too long|\blimit\b|credit|billing|invalid|not enough/i
 
 /**
@@ -122,8 +122,10 @@ let grace: { cancel: () => void } | undefined
 let lastResumeAt = 0
 let quickRefails = 0
 let cooldowns = 0
-/** The mod's own resume is being handed over. */
-let resuming = false
+/** When the person last ran a slash command. Only one that starts a turn takes over. */
+let commandAt = 0
+/** A command that starts a turn does so within this long. */
+export const COMMAND_TURN_MS = 10_000
 /** A compaction somebody asked for is running: its failure is not a turn that needs resuming. */
 let compacting = 0
 /**
@@ -177,6 +179,27 @@ function stop($: EngineInterface, why: string) {
   void log($, `stopped: ${why}`)
 }
 
+/**
+ * /clear, /resume and the like swap the chat under the running mod, and /clear raises no session.start for it: the id
+ * is read again before anything goes into the chat. True when it is another chat; the drop was the old one's.
+ */
+async function isOtherChat($: EngineInterface): Promise<boolean> {
+  let id: string
+  try {
+    id = await $.session.id()
+  } catch {
+    return false
+  }
+  if (!id || id === sid) return false
+  stop($, 'another chat was opened')
+  await log($, 'another chat was opened') // under the old name; the next line goes to the new chat's file
+  sid = id
+  lastFailure = undefined
+  retryStreak = 0
+  lastResumeAt = quickRefails = cooldowns = 0
+  return true
+}
+
 function schedule($: EngineInterface, d: Drop, ms: number) {
   const wait = ms >= 60_000 ? `${Math.round(ms / 60_000)} min` : `${ms / 1000}s`
   $.ui.status(`Connection lost. Retrying in ${wait} (try ${d.attempt + 1})`)
@@ -217,7 +240,7 @@ async function startDrop($: EngineInterface, label: string) {
 }
 
 async function probe($: EngineInterface, d: Drop) {
-  if (drop !== d) return
+  if (drop !== d || (await isOtherChat($))) return
   const elapsed = (await $.clock.now()) - d.startedAt
   if (drop !== d) return
   if (elapsed > MAX_PROBE_MS) {
@@ -238,7 +261,7 @@ async function probe($: EngineInterface, d: Drop) {
   } catch (err) {
     why = String(err).slice(0, 200)
   }
-  if (drop !== d) return // the person typed something meanwhile
+  if (drop !== d || (await isOtherChat($))) return // the person typed something, or went elsewhere, meanwhile
   if (why !== undefined) {
     void log($, `probe ${d.attempt} failed: ${why}`)
     schedule($, d, delayFor(d.attempt, elapsed))
@@ -250,15 +273,12 @@ async function probe($: EngineInterface, d: Drop) {
     lastResumeAt = await $.clock.now()
     if (drop !== d) return
     try {
-      resuming = true
       // The app may never confirm a queued prompt; by then it has it, and the next drop must be seen.
       const r = await Promise.race([$.prompt.submit({ text: RESUME_TEXT }), $.clock.sleep(SUBMIT_CONFIRM_MS).then(() => undefined)])
       if (r && r.drop !== undefined) throw new Error(r.drop)
       break
     } catch (err) {
       void log($, `resume refused: ${String(err).slice(0, 200)}`)
-    } finally {
-      resuming = false
     }
     const wait = RESEND_MS[i]
     if (wait === undefined) {
@@ -267,7 +287,7 @@ async function probe($: EngineInterface, d: Drop) {
       return
     }
     await $.clock.sleep(wait)
-    if (drop !== d) return
+    if (drop !== d || (await isOtherChat($))) return
   }
   if (drop === d) drop = undefined
   void savePending($, undefined)
@@ -364,6 +384,7 @@ export const register: Register = on => {
   on('classic.StopFailure', async ($, e, next) => {
     const r = await next(e)
     if (e.agent_id) return r // a subagent's failure is its parent turn's business
+    await isOtherChat($)
     retryStreak = 0
     if (compacting) {
       lastFailure = false
@@ -393,14 +414,20 @@ export const register: Register = on => {
   }).catch(($, e, next) => next(e))
 
   // A verdict on an earlier turn says nothing about this one.
-  on('turn.start', async (_, e, next) => {
-    if (!e.agentId) lastFailure = undefined
+  on('turn.start', async ($, e, next) => {
+    if (!e.agentId) {
+      lastFailure = undefined
+      if (drop && commandAt && (await $.clock.now()) - commandAt < COMMAND_TURN_MS) stop($, 'the person ran a command')
+    }
     return next(e)
   }).catch(($, e, next) => next(e))
 
-  // A prompt the person sends themselves takes over, also when another mod sends it for them.
+  // A prompt the person sends themselves takes over, also when another mod sends it for them or holds it, and also
+  // while the resume is being handed over (the mod's own resume does not pass this hook). A command such as
+  // /keepwarm runs without a turn and must not leave the chat stopped: that is known at turn.start.
   on('prompt.submit', async ($, e, next) => {
-    if (!resuming && (e.origin.kind !== 'plugin' || e.origin.asUser === true)) stop($, 'the person sent a prompt')
+    if (e.command) commandAt = await $.clock.now()
+    else if (e.origin.kind !== 'plugin' || e.origin.asUser === true) stop($, 'the person sent a prompt')
     return next(e)
   }).catch(($, e, next) => next(e))
 }

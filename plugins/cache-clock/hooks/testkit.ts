@@ -33,9 +33,14 @@ export const VERY_LONG = { timeoutMs: 360_000 }
 
 export type ForkResult =
   | { isAnswered: true; text: string; model: string; usage: Usage }
-  | { isAnswered: false; reason: 'api-error' | 'empty-reply' | 'aborted'; status?: number; usage: Usage }
+  | { isAnswered: false; reason: 'api-error' | 'empty-reply' | 'aborted'; status?: number | null; error?: string; usage: Usage }
   | { isAnswered: false; reason: 'nothing-to-fork' }
 export type Usage = { input_tokens: number; output_tokens: number; cache_read_input_tokens: number; cache_creation_input_tokens: number }
+
+/** The files that keep a waiting message of a chat, parsed. */
+export function kept(w: World, sid = SID): { path: string; phase: string; held: string[]; raw: string[]; owner: string; beat: number }[] {
+  return [...w.files].filter(([p]) => p.startsWith(`${HOME}/.claude/cache-clock-held/${sid}`) && p.endsWith('.json')).map(([path, text]) => ({ path, ...JSON.parse(text) }))
+}
 
 export type World = {
   clock: MockClock
@@ -72,6 +77,8 @@ export type World = {
   scanError: string
   /** When set, the helper process itself fails: exit 2 with this on stderr (script or python missing). */
   scanCrash: string
+  /** How long the transcript helper takes. */
+  scanDelayMs: number
   /** How many JSONL appends still fail (exit 1) before they work again. */
   jsonlFailures: number
   /** `$.session.compact` from the mod: 'ok' compacts, 'refuse' rejects (desktop), 'skip' answers a skip. */
@@ -107,6 +114,13 @@ export type World = {
   cutEndsTurn: boolean
   /** The network is down until this time: the mod's connection check gets no answer. */
   downUntil: number
+  /** What the check says then: no status for a dropped connection, 403 with invalid_request for a refused network. */
+  downStatus: number | null
+  downError: string
+  /** The chat this process has open; /clear changes it with no session.start. */
+  sid: string
+  /** The rows of the chat. */
+  rows: { role: string; text: string }[]
   /** The connection check never settles at all. */
   probeHangs: boolean
   probes: number[]
@@ -126,6 +140,9 @@ export type Options = {
   now?: number
   lastAssistantTs?: string
   lastBoundaryTs?: string
+  rows?: { role: string; text: string }[]
+  boxGone?: boolean
+  scanCrash?: string
 }
 
 export const okFork = (read: number, write = 0): ForkResult => ({
@@ -198,7 +215,8 @@ export async function setup($: $T, on: On, o: Options): Promise<World> {
     lastBoundaryTs: o.lastBoundaryTs ?? null,
     scans: 0,
     scanError: '',
-    scanCrash: '',
+    scanCrash: o.scanCrash ?? '',
+    scanDelayMs: 0,
     jsonlFailures: 0,
     sessionCompact: 'ok',
     compactCommand: 'compacts',
@@ -213,11 +231,15 @@ export async function setup($: $T, on: On, o: Options): Promise<World> {
     refusePerson: '',
     fillDelayMs: 0,
     refuseTimes: 0,
-    boxGone: false,
+    boxGone: o.boxGone ?? false,
     cutCompactions: 0,
     cutEndsTurn: false,
     cutText: 'Error during compaction: API Error: Connection dropped (ECONNRESET). The response above may be incomplete.',
     downUntil: 0,
+    downStatus: null,
+    downError: 'server_error',
+    sid: SID,
+    rows: o.rows ?? [],
     probeHangs: false,
     probes: [],
     statuses: [],
@@ -255,7 +277,11 @@ export async function setup($: $T, on: On, o: Options): Promise<World> {
     w.versions.set(p, at + 1)
     return { value: e.ifVersion === undefined ? undefined : { isSet: true, version: at + 1 } } as never
   })
-  on('fs.list', () => ({ value: [] }))
+  on('fs.list', (_, e) => {
+    const dir = `${key(e.path)}/`
+    const at = clock.now()
+    return { value: [...w.files.keys()].filter(p => p.startsWith(dir)).map(p => ({ name: p.slice(dir.length), kind: 'file', size: 0, mtimeMs: at, isLink: false })) } as never
+  })
   on('fs.remove', (_, e) => {
     w.files.delete(key(e.path))
     return { value: undefined }
@@ -268,9 +294,10 @@ export async function setup($: $T, on: On, o: Options): Promise<World> {
     w.probes.push(clock.now())
     if (w.probeHangs) await clock.sleep(400 * HOUR)
     const usage = { input_tokens: 0, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 }
-    return { value: (clock.now() < w.downUntil ? { isAnswered: false, reason: 'api-error', status: 0, error: 'Connection error.', usage } : { isAnswered: true, text: 'OK', model: 'haiku', usage }) as never }
+    return { value: (clock.now() < w.downUntil ? { isAnswered: false, reason: 'api-error', status: w.downStatus, error: w.downError, usage } : { isAnswered: true, text: 'OK', model: 'haiku', usage }) as never }
   })
-  on('session.id', () => ({ value: SID }))
+  on('session.id', () => ({ value: w.sid }))
+  on('session.messages', () => ({ value: w.rows }) as never)
   on('session.info', () => ({ value: { transcriptPath: 'C:/Users/tester/.claude/projects/p/x.jsonl' } }) as never)
   on('session.usage', () => ({ value: { startedAt: 0, context: { tokens: w.tokens, window: 1_000_000 }, rateLimits: [] } }) as never)
   on('process.run', async (_, e) => {
@@ -278,6 +305,7 @@ export async function setup($: $T, on: On, o: Options): Promise<World> {
     const done = (stdout: string) => ({ value: { exitCode: 0, stdout, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } })
     if (script.endsWith('/bin/transcript_scan.py')) {
       w.scans++
+      if (w.scanDelayMs) await clock.sleep(w.scanDelayMs)
       if (w.scanCrash) return { value: { exitCode: 2, stdout: '', stderr: w.scanCrash, isStdoutTruncated: false, isStderrTruncated: false } }
       if (w.scanError) return done(JSON.stringify({ ttl: null, lastAssistantTs: null, lastBoundaryTs: null, bytesRead: 0, error: w.scanError }))
       return done(JSON.stringify({ ttl: w.ttl, lastAssistantTs: w.lastAssistantTs, lastBoundaryTs: w.lastBoundaryTs, bytesRead: 1 }))
