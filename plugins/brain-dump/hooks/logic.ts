@@ -276,10 +276,52 @@ export function stamp(ms: number): string {
   return new Date(ms).toISOString().replace(/[:.]/g, '-')
 }
 
-/** The home folder from the plugin's install path (the part before `/.claude/`), or ''. */
+/**
+ * What to put in the prompt box when the app has put the stopped message back over the brief, or next to it
+ * (a dropped message returns to the box; seen live 2026-12-23, even twice). Null: leave the box alone, because it
+ * shows the brief, is empty, or holds something of the person's.
+ */
+export function boxAfterDrop(box: string, brief: string, typed: string): string | null {
+  const b = box.trim()
+  if (b === '' || b === brief.trim()) return null
+  const rest = b.split(brief.trim()).join('').split(typed.trim()).join('').trim()
+  return rest === '' ? brief : null
+}
+
+/** What `changeShared` needs from the disk. */
+export type SharedFile = {
+  /** The file's version and text; version 0 when there is no file. */
+  read: () => Promise<{ version: number; text: string }>
+  /** Writes only while the file stands at that version; false when somebody else got there first. */
+  write: (text: string, ifVersion: number) => Promise<boolean>
+  sleep: (ms: number) => Promise<unknown>
+}
+
+/**
+ * Changes a file that several chats write. Reading and writing it whole lost the line of whoever came second;
+ * a write that finds the file changed is now done again on the new text (measured 2026-12-23: 3 programs, 120
+ * lines at once, none lost). False when it never got its turn.
+ */
+export async function changeShared(file: SharedFile, change: (old: string) => string, tries = 40): Promise<boolean> {
+  let errors = 0
+  for (let i = 0; i < tries; i++) {
+    try {
+      const { version, text } = await file.read()
+      if (await file.write(change(text), version)) return true
+    } catch {
+      // Being written, or just removed: look again at once. A disk that keeps refusing is given up.
+      if (++errors >= 5) return false
+      continue
+    }
+    await file.sleep(15 + Math.floor(Math.random() * 60))
+  }
+  return false
+}
+
+/** The home folder from an installed copy's path (the part before `/.claude/plugins/`), or ''. */
 export function homeFromRoot(root: string): string {
   const p = root.replace(/\\/g, '/')
-  const i = p.indexOf('/.claude/')
+  const i = p.indexOf('/.claude/plugins/')
   return i > 0 ? p.slice(0, i) : ''
 }
 
@@ -287,4 +329,32 @@ export function homeFromRoot(root: string): string {
 export function switchedOff(json: string): boolean {
   const data: unknown = JSON.parse(json)
   return !!data && typeof data === 'object' && (data as Record<string, unknown>)['brain-dump'] === false
+}
+
+// ---------------------------------------------------------------- attachments
+
+export const MAX_SLICES = 64
+export type MediaPart = { deny?: string; unreadable?: string; base64?: string; mediaType?: string; next?: number }
+
+/** One attachment, all its slices. Throws rather than return part of a file or an empty one. */
+export async function readWhole(
+  read: (offset: number | undefined) => Promise<MediaPart>,
+  declaredType: string | undefined,
+  n: number,
+): Promise<{ base64: string; mediaType: string | undefined }> {
+  let base64 = ''
+  let mediaType = declaredType
+  let offset: number | undefined
+  for (let slices = 0; ; slices++) {
+    if (slices >= MAX_SLICES) throw new Error(`attachment ${n} is larger than ${MAX_SLICES} slices`)
+    const part = await read(offset)
+    if (part.deny !== undefined) throw new Error(`attachment ${n} refused: ${part.deny}`)
+    if (part.unreadable !== undefined) throw new Error(`attachment ${n} unreadable: ${part.unreadable}`)
+    base64 += part.base64 ?? ''
+    mediaType = part.mediaType || mediaType
+    if (part.next === undefined) break
+    offset = part.next
+  }
+  if (!base64) throw new Error(`attachment ${n} is empty`)
+  return { base64, mediaType }
 }

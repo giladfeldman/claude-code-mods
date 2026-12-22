@@ -113,3 +113,12 @@ test('settings, paths and the switch', () => {
   expect(switchedOff('{"compaction-keeper": false}')).toBe(true)
   expect(switchedOff('{"compaction-keeper": true, "x": false}')).toBe(false)
 })
+
+test('the instructions given before this block count towards the 10,000 characters; the core is never cut', () => {
+  const state = 'x'.repeat(20_000)
+  const with3k = buildInstructions({ statePath: 'C:/p.md', state, reserved: 3_000 })
+  expect(with3k.text.length).toBeLessThanOrEqual(MAX_CHARS - 3_000)
+  expect(with3k.text.length).toBeGreaterThan(MAX_CHARS - 3_500)
+  expect(with3k.stateTrimmed).toBe(true)
+  expect(buildInstructions({ statePath: 'C:/p.md', state, reserved: 50_000 }).text).toBe(CORE_INSTRUCTIONS)
+})

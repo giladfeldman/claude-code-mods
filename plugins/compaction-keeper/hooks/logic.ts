@@ -159,10 +159,15 @@ export function trimState(text: string, budget: number): string {
 
 export type Instructions = { text: string; stateChars: number; stateTrimmed: boolean; extraChars: number }
 
-/** Core instructions, then the state file (labelled), then the extra instructions; never over MAX_CHARS. */
-export function buildInstructions(args: { statePath?: string; state?: string | null; extra?: string | null }): Instructions {
+/**
+ * Core instructions, then the state file (labelled), then the extra instructions; never over MAX_CHARS
+ * together with `reserved`, the characters of the instructions that come before this block (the person's
+ * own, or another mod's). The core is never cut.
+ */
+export function buildInstructions(args: { statePath?: string; state?: string | null; extra?: string | null; reserved?: number }): Instructions {
+  const max = Math.max(CORE_INSTRUCTIONS.length, MAX_CHARS - (args.reserved ?? 0))
   let text = CORE_INSTRUCTIONS
-  let room = MAX_CHARS - text.length
+  let room = max - text.length
   let extraBlock = ''
   const extra = (args.extra ?? '').trim()
   if (extra) {
@@ -190,7 +195,7 @@ export function buildInstructions(args: { statePath?: string; state?: string | n
     }
   }
   text += stateBlock + extraBlock
-  return { text: text.slice(0, MAX_CHARS), stateChars, stateTrimmed, extraChars: extraBlock ? extra.length : 0 }
+  return { text: text.slice(0, max), stateChars, stateTrimmed, extraChars: extraBlock ? extra.length : 0 }
 }
 
 /** What Claude is told right after a compaction. */
@@ -320,10 +325,40 @@ export function switchedOff(json: string): boolean {
   return !!data && typeof data === 'object' && (data as Record<string, unknown>)[PLUGIN] === false
 }
 
-/** The home folder from a plugin root under ~/.claude; '' when the root is elsewhere. */
+/** What `changeShared` needs from the disk. */
+export type SharedFile = {
+  /** The file's version and text; version 0 when there is no file. */
+  read: () => Promise<{ version: number; text: string }>
+  /** Writes only while the file stands at that version; false when somebody else got there first. */
+  write: (text: string, ifVersion: number) => Promise<boolean>
+  sleep: (ms: number) => Promise<unknown>
+}
+
+/**
+ * Changes a file that several chats write. Reading and writing it whole lost the line of whoever came second;
+ * a write that finds the file changed is now done again on the new text (measured 2026-12-23: 3 programs, 120
+ * lines at once, none lost). False when it never got its turn.
+ */
+export async function changeShared(file: SharedFile, change: (old: string) => string, tries = 40): Promise<boolean> {
+  let errors = 0
+  for (let i = 0; i < tries; i++) {
+    try {
+      const { version, text } = await file.read()
+      if (await file.write(change(text), version)) return true
+    } catch {
+      // Being written, or just removed: look again at once. A disk that keeps refusing is given up.
+      if (++errors >= 5) return false
+      continue
+    }
+    await file.sleep(15 + Math.floor(Math.random() * 60))
+  }
+  return false
+}
+
+/** The home folder from an installed copy's path (~/.claude/plugins/...); '' when the root is elsewhere. */
 export function homeFromRoot(root: string): string {
   const p = root.replace(/\\/g, '/')
-  const i = p.indexOf('/.claude/')
+  const i = p.indexOf('/.claude/plugins/')
   return i > 0 ? p.slice(0, i) : ''
 }
 
@@ -373,7 +408,7 @@ export function settingsReport(a: {
 }): string {
   const s = a.settings
   const lines = [
-    `compaction-keeper 1.0.1: ${a.isOff ? 'SWITCHED OFF in ~/.claude/mods/switches.json' : 'on'}`,
+    `compaction-keeper: ${a.isOff ? 'SWITCHED OFF in ~/.claude/mods/switches.json' : 'on'}`,
     '- Summary instructions: added to every compaction (manual and automatic).',
     `- State file: ${s.stateFile ? `${s.stateFile}${a.statePath && a.statePath !== s.stateFile ? ` -> ${a.statePath}` : ''} (${a.stateExists === null ? 'unknown' : a.stateExists ? 'exists' : 'not found'})` : 'none'}`,
     `- Extra instructions: ${s.extraInstructions ? (looksLikePath(s.extraInstructions) ? `file ${s.extraInstructions}` : `${s.extraInstructions.length} characters of text`) : 'none'}`,

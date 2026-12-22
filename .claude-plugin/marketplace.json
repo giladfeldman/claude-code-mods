@@ -9,25 +9,25 @@
       "name": "brain-dump",
       "source": "./plugins/brain-dump",
       "description": "Offers to shape a long, loose first prompt into a four-part brief, asking up to three gap questions first",
-      "version": "1.0.1"
+      "version": "1.0.2"
     },
     {
       "name": "cache-clock",
       "source": "./plugins/cache-clock",
       "description": "Counts down until the chat's prompt cache goes cold, keeps it warm on request or automatically, and compacts big cold chats before new work",
-      "version": "1.0.2"
+      "version": "1.1.0"
     },
     {
       "name": "auto-reconnect",
       "source": "./plugins/auto-reconnect",
       "description": "Resumes a session by itself after a network, VPN or certificate drop",
-      "version": "1.0.1"
+      "version": "1.1.0"
     },
     {
       "name": "compaction-keeper",
       "source": "./plugins/compaction-keeper",
       "description": "Tells every compaction's summariser what to keep (goal, decisions, verified work, next steps, your state file), tells Claude afterwards that the chat was compacted, and can warn Claude before an automatic compaction",
-      "version": "1.0.1"
+      "version": "1.0.2"
     }
   ]
 }

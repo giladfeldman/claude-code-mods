@@ -125,9 +125,69 @@ export function cases(surface: (typeof SURFACES)[number]): void {
     expect(w.files.get(LOG) ?? '').not.toMatch(/no answer within 2 minutes/)
     await w.clock.advance(1_000)
     expect(w.files.get(LOG)).toMatch(/ping 1 \(auto\): read 0k, write 0k, error: no answer within 2 minutes/)
-    await w.clock.advance(1_000)
-    expect(w.forks.length).toBe(2) // the retry, already due
+    expect(w.forks.length).toBe(1) // a late answer still has 20 seconds
+    await w.clock.advance(21_000)
+    expect(w.forks.length).toBe(2)
     expect(w.files.get(LOG)).toMatch(/ping 2 \(auto\): read 50k/)
+    // The first answer comes after the second ping did: nothing is counted twice.
+    await w.clock.advance(9 * MIN)
+    expect(w.files.get(LOG)).not.toMatch(/answered after the 2-minute limit/)
+    expect(w.files.get(LOG)).toMatch(/answered late; a newer one had gone out/)
+  })
+
+  test(`[${surface}] a ping that answers just after the limit counts, and is not sent again`, LONG, async ($, on) => {
+    const w = await setup($, on, { surface, ttl: '1h' })
+    await reply($, w)
+    w.forkImpl = async () => {
+      await w.clock.sleep(2 * MIN + 5_000)
+      return okFork(w.tokens)
+    }
+    await cmd($, 'keepwarm', 'auto')
+    await w.clock.advance(50 * MIN)
+    expect(w.forks.length).toBe(1)
+    await w.clock.advance(2 * MIN + 6_000)
+    expect(w.files.get(LOG)).toMatch(/ping 1 \(auto\) answered after the 2-minute limit: read 50k/)
+    await w.clock.advance(5 * MIN)
+    expect(w.forks.length).toBe(1)
+  })
+
+  test(`[${surface}] a question left open: the cache is kept warm, counted from the question; once answered, no ping goes out`, LONG, async ($, on) => {
+    const w = await setup($, on, { surface, ttl: '1h' })
+    await reply($, w) // the silent keep warm starts
+    await w.clock.advance(20 * MIN)
+    await $.turn.start({ text: 'go', turnId: 'q1' } as never)
+    await w.clock.advance(MIN)
+    // Short on purpose: the engine gives this simulated question 40 s of real time. In the real program the mod held
+    // a tool open for 78 s with nothing cut (2026-12-23).
+    w.askDelayMs = 55 * MIN
+    w.answers = ['A']
+    const open = $.tool.call({ tool: 'AskUserQuestion', questions: [{ question: 'Which?', header: 'Pick', multiSelect: false, options: [{ label: 'A', description: 'a' }, { label: 'B', description: 'b' }] }] } as never)
+    await w.clock.advance(49 * MIN)
+    expect(w.forks.length).toBe(0) // 70 minutes after the reply, 49 after the question
+    await w.clock.advance(MIN + 5_000)
+    expect(w.forks.length).toBe(1)
+    await w.clock.advance(5 * MIN)
+    await open
+    // Answered: the model is at work again, and nothing pings over it.
+    await w.clock.advance(55 * MIN)
+    expect(w.forks.length).toBe(1)
+    expect(w.jsonl.some(l => l.ev === 'stop')).toBe(false)
+  })
+
+  test(`[${surface}] a turn nobody typed (a background task ends) during a ping is a real turn`, LONG, async ($, on) => {
+    const w = await setup($, on, { surface, ttl: '1h' })
+    await reply($, w)
+    w.forkImpl = async () => {
+      await w.clock.sleep(30_000)
+      return okFork(w.tokens)
+    }
+    await cmd($, 'keepwarm', 'auto')
+    await w.clock.advance(50 * MIN) // the ping is out
+    await w.clock.advance(10_000)
+    w.tokens = 61_000
+    await reply($, w) // no prompt of the person before it
+    const ui = await $.ui.mount(band(surface))
+    expect(JSON.stringify(await ui.findAll({ type: 'Text' }))).toContain('61k')
   })
 
   test(`[${surface}] "nothing to fork" stops keep warm`, MEDIUM, async ($, on) => {

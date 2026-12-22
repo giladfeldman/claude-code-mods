@@ -1,6 +1,6 @@
 // cache-clock: pure functions (no `$`), tested in logic.test.ts.
 
-import type { CacheClockClock, CacheClockMode, CacheClockPing, CacheClockTtlSource, CacheClockWarm } from '../types'
+import type { CacheClockClock, CacheClockHold, CacheClockMode, CacheClockPing, CacheClockTtlSource, CacheClockWarm } from '../types'
 
 // ---------------------------------------------------------------- constants
 
@@ -33,6 +33,35 @@ export const COMPACT_QUIET_MS = 10 * MIN
 export const CLASSIFY_MAX_CHARS = 2_000
 export const INSTRUCTION_MSG_CHARS = 1_500
 export const COMPACT_WAIT_MS = 5 * MIN
+/** How long the failed /compact has to say why, before the error itself is taken. */
+export const COMMAND_SAYS_MS = 3 * SEC
+/** And how long after a turn that ended without a compaction. */
+export const TURN_SAYS_MS = 5 * SEC
+/** The longest wait for a /compact that is visibly still running. */
+export const COMPACT_MAX_MS = 20 * MIN
+/** Compactions tried for one held message when the connection keeps cutting them off. */
+export const COMPACT_TRIES = 3
+/** Waiting for the network: checks at 5, 10, 20, then every 30 s; every 5 minutes after half an hour. */
+export const NET_BACKOFF_MS = [5 * SEC, 10 * SEC, 20 * SEC, 30 * SEC]
+export const NET_FAST_MS = 30 * MIN
+export const NET_SLOW_MS = 5 * MIN
+/** A held message older than this is not sent on its own any more. */
+export const HELD_SEND_MAX_MS = 12 * HOUR
+/** Pauses before the held message is handed to the app again after a refusal. */
+export const RESEND_MS = [2 * SEC, 10 * SEC]
+/** The longest a message waits for the "new task?" check. */
+export const CLASSIFY_WAIT_MS = 20 * SEC
+/** Between tries when the network keeps a ping from getting out and the cache is still warm. */
+export const NET_RETRY_MS = MIN
+/** How long the app gets to confirm the held message before a new message is treated as usual again. */
+export const SEND_CONFIRM_MS = 30_000
+/**
+ * How long the held message waits, once the chat is compacted, for one the app has been holding: a message
+ * typed during a compaction is let go about half a second after it ends (seen live 2026-12-22).
+ */
+export const JOIN_WAIT_MS = 4_000
+/** The longest it waits for a message that is on its way through the hooks. */
+export const JOIN_MAX_MS = 20_000
 export const SHRINK_RATIO = 0.6
 export const HELD_MAX_AGE_MS = 7 * 24 * HOUR
 export const WHY_MAX = 160
@@ -55,10 +84,40 @@ export const ASK_HEADER = 'Compact?'
 
 // ---------------------------------------------------------------- small formatters
 
-/** The home folder from the plugin's install path (the part before `/.claude/`), or ''. */
+/** What `changeShared` needs from the disk. */
+export type SharedFile = {
+  /** The file's version and text; version 0 when there is no file. */
+  read: () => Promise<{ version: number; text: string }>
+  /** Writes only while the file stands at that version; false when somebody else got there first. */
+  write: (text: string, ifVersion: number) => Promise<boolean>
+  sleep: (ms: number) => Promise<unknown>
+}
+
+/**
+ * Changes a file that several chats write. Reading and writing it whole lost the line of whoever came second;
+ * a write that finds the file changed is now done again on the new text (measured 2026-12-23: 3 programs, 120
+ * lines at once, none lost). False when it never got its turn.
+ */
+export async function changeShared(file: SharedFile, change: (old: string) => string, tries = 40): Promise<boolean> {
+  let errors = 0
+  for (let i = 0; i < tries; i++) {
+    try {
+      const { version, text } = await file.read()
+      if (await file.write(change(text), version)) return true
+    } catch {
+      // Being written, or just removed: look again at once. A disk that keeps refusing is given up.
+      if (++errors >= 5) return false
+      continue
+    }
+    await file.sleep(15 + Math.floor(Math.random() * 60))
+  }
+  return false
+}
+
+/** The home folder from an installed copy's path (the part before `/.claude/plugins/`), or ''. */
 export function homeFromRoot(root: string): string {
   const p = root.replace(/\\/g, '/')
-  const i = p.indexOf('/.claude/')
+  const i = p.indexOf('/.claude/plugins/')
   return i > 0 ? p.slice(0, i) : ''
 }
 
@@ -234,6 +293,8 @@ export type TickInput = {
   warm: CacheClockWarm
   clock: CacheClockClock
   working: boolean
+  /** A tool of the main chat is open: a question waiting for the person, a permission, a long command. */
+  inTool: boolean
   inFlight: boolean
 }
 
@@ -257,11 +318,14 @@ export function decideTick(t: TickInput): TickAction {
   if (w.mode === 'auto' && now - (w.lastPersonMsgAt || w.startedAt) >= AUTO_IDLE_MS)
     return stop('3 hours passed since your last message', 'Press "Auto keep warm" or type /keepwarm auto to start again.')
   if (w.mode === 'pilot' && now - w.pilotSince >= PILOT_SPAN_MS) return stop('8 hours passed since the last reply')
-  if (w.failures >= MAX_FAILURES) return stop(`${MAX_FAILURES} pings in a row failed`)
+  // Failures the network explains go on until the cache runs out (the rule below).
+  if (w.failures >= MAX_FAILURES && !isNetworkFailure(w.last?.error ?? '')) return stop(`${MAX_FAILURES} pings in a row failed`)
   if (c.tokens >= SIZE_CAP) return stop(`the chat reached ${kTokens(c.tokens)} tokens and is about to compact`, 'Use /compact or start a new chat.')
   // Busy guards: only after every stop rule, so a stuck flag never keeps keep warm alive.
   if (t.inFlight || w.sending) return { kind: 'wait' }
-  if (t.working) return { kind: 'wait' }
+  // While a tool is open no request is running and the cache ages. 18 of 18 traced silences of keep warm were a
+  // question left unanswered (2026-12-23); a ping then reads the whole chat from the cache as usual.
+  if (t.working && !t.inTool) return { kind: 'wait' }
   if (now < nextDue(w, c)) return { kind: 'wait' }
   if (now >= expiresAt(c))
     return stop(
@@ -278,8 +342,8 @@ export type PingOutcome =
 
 export type PingApplied = { warm: CacheClockWarm; lastReplyEnd: number; stop: StopReason | null; ping: CacheClockPing }
 
-/** Folds a ping's outcome into the run. `startAt` is when the ping was sent. */
-export function applyPing(w: CacheClockWarm, c: CacheClockClock, outcome: PingOutcome, startAt: number): PingApplied {
+/** Folds a ping's outcome into the run. `startAt` is when the ping was sent, `now` when its outcome was known. */
+export function applyPing(w: CacheClockWarm, c: CacheClockClock, outcome: PingOutcome, startAt: number, now = startAt): PingApplied {
   const n = w.pings + 1
   if (outcome.kind === 'nothing-to-fork') {
     const ping: CacheClockPing = { n, ok: false, read: 0, write: 0, input: 0, out: 0, error: 'nothing to fork' }
@@ -292,11 +356,13 @@ export function applyPing(w: CacheClockWarm, c: CacheClockClock, outcome: PingOu
   }
   if (outcome.kind === 'failed') {
     const failures = w.failures + 1
+    // A ping the network stopped cost nothing and the cache may outlive the drop: keep trying while it is warm.
+    const waits = failures >= MAX_FAILURES && isNetworkFailure(outcome.error) && now + NET_RETRY_MS < expiresAt(c)
     const ping: CacheClockPing = { n, ok: false, read: 0, write: 0, input: 0, out: 0, error: outcome.error || 'failed' }
     return {
-      warm: { ...w, sending: false, pings: n, failures, retryAt: startAt + RETRY_MS, lastPingAt: startAt, last: ping, prevOk: false },
+      warm: { ...w, sending: false, pings: n, failures, retryAt: now + (waits ? NET_RETRY_MS : RETRY_MS), lastPingAt: startAt, last: ping, prevOk: false },
       lastReplyEnd: c.lastReplyEnd,
-      stop: failures >= MAX_FAILURES ? { why: `${MAX_FAILURES} pings in a row failed (last: ${ping.error})`, restart: RESTART_BUTTON } : null,
+      stop: failures >= MAX_FAILURES && !waits ? { why: `${MAX_FAILURES} pings in a row failed (last: ${ping.error})`, restart: RESTART_BUTTON } : null,
       ping,
     }
   }
@@ -313,6 +379,41 @@ export function applyPing(w: CacheClockWarm, c: CacheClockClock, outcome: PingOu
     stop,
     ping,
   }
+}
+
+/** Folds in the answer of a ping that came after it had been given up. Null when a newer ping has gone out since. */
+export function applyLatePing(w: CacheClockWarm, c: CacheClockClock, outcome: PingOutcome, startAt: number): PingApplied | null {
+  if (outcome.kind !== 'ok' || w.lastPingAt !== startAt || w.sending) return null
+  // The same ping, not one more.
+  return applyPing({ ...w, pings: w.pings - 1 }, c, outcome, startAt)
+}
+
+/** The lines above the prompt while a message waits for a compaction. */
+export function holdLines(h: CacheClockHold): { head: string; message: string; tip: string } {
+  const what = h.phase === 'offline' ? 'No connection' : h.phase === 'sending' ? 'Sending your message' : 'Compacting this chat first'
+  const kept = h.phase === 'offline' ? 'your message is kept and goes in once the connection is back' : h.phase === 'sending' ? 'the chat is compacted' : 'your message is kept and goes in right after'
+  return {
+    head: `${what} (${mmss(h.now - h.since)}): ${kept}.`,
+    message: `Kept${h.count > 1 ? ` (${h.count} messages)` : ''}: "${h.text}"`,
+    tip: 'You can already send more: it is added to the kept message. No need to send anything twice.',
+  }
+}
+
+/**
+ * What the prompt box should hold once texts in it have been sent: the box without them. Null when the box holds
+ * none of them. The app puts a message a hook stopped back in the box, sometimes twice, and next to whatever is
+ * there (seen live 2026-12-23). A short text only counts when it is all the box holds: "yes" is also part of a draft.
+ */
+export function boxWithout(box: string, texts: readonly string[]): string | null {
+  let rest = box
+  let hit = false
+  for (const t of texts.map(x => x.trim()).filter(x => x !== '').sort((a, b) => b.length - a.length)) {
+    if (t.length < 20 && rest.split(t).join('').trim() !== '') continue
+    if (!rest.includes(t)) continue
+    rest = rest.split(t).join('')
+    hit = true
+  }
+  return hit ? rest.trim() : null
 }
 
 export function modeName(mode: CacheClockMode): string {
@@ -363,6 +464,49 @@ export function evWake(sid: string, now: number, pings: number, lastPingAt: numb
 
 export function evStop(sid: string, now: number, pings: number, why: string): PilotEvent {
   return { sid, ts: isoSeconds(now), ev: 'stop', pings, why: collapse(why).slice(0, WHY_MAX) }
+}
+
+// ---------------------------------------------------------------- network failures
+
+const NOT_NETWORK = /\blimit\b|too long|not enough messages|credit|billing|api error 4(?!03|08)\d\d/i
+const NETWORK =
+  /connection|network|ECONN|ENOTFOUND|EAI_AGAIN|ENETUNREACH|EHOSTUNREACH|ETIMEDOUT|EPIPE|socket|fetch failed|timed out|no answer within|overloaded|certificat|\bSSL\b|\bTLS\b|getaddrinfo|can't reach|internal server error|(?:HTTP|api error:?) ?(?:0|403|408|5\d\d)\b/i
+
+/** Whether an error text describes a failure that clears once the network or the service is back. */
+export function isNetworkFailure(text: string): boolean {
+  return NETWORK.test(text) && !NOT_NETWORK.test(text)
+}
+
+/** Whether the person stopped the compaction themselves. */
+export function isCancelled(text: string): boolean {
+  return /cancel|\babort|interrupted by/i.test(text) && !isNetworkFailure(text)
+}
+
+/** Whether what /compact printed says it failed. */
+export function commandFailed(text: string): boolean {
+  return /^\s*(error|not enough messages|api error)|failed|cancel/i.test(text.slice(0, 200))
+}
+
+/** The pause before the next network check. */
+export function netDelay(attempt: number, elapsedMs: number): number {
+  if (elapsedMs >= NET_FAST_MS) return NET_SLOW_MS
+  return NET_BACKOFF_MS[Math.min(attempt, NET_BACKOFF_MS.length - 1)]!
+}
+
+// ---------------------------------------------------------------- held messages on disk
+
+export type Held = { savedAt: number; phase: 'waiting' | 'sending'; held: string[]; raw: string[] }
+
+/** The saved message, or null when the file is broken or empty. */
+export function parseHeld(json: string): Held | null {
+  try {
+    const d = JSON.parse(json) as Partial<Held>
+    const texts = (v: unknown): v is string[] => Array.isArray(v) && v.length > 0 && v.every(x => typeof x === 'string')
+    if (typeof d.savedAt !== 'number' || !texts(d.held) || !texts(d.raw)) return null
+    return { savedAt: d.savedAt, phase: d.phase === 'sending' ? 'sending' : 'waiting', held: d.held, raw: d.raw }
+  } catch {
+    return null
+  }
 }
 
 // ---------------------------------------------------------------- compact-first

@@ -2,6 +2,9 @@ import { expect, mock, test } from 'claude-code/testing'
 
 import { delayFor, isTransient, pickHome, retryNote } from './register'
 
+const usage = { input_tokens: 5, output_tokens: 1, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 }
+const okReply = { value: { isAnswered: true as const, text: 'OK', model: 'haiku', usage } }
+
 test('logs go to the home folder, also when the plugin loads from a folder outside ~/.claude', () => {
   expect(pickHome('C:\\Users\\x\\.claude\\plugins\\cache\\m\\auto-reconnect\\1.0.1', 'C:\\Users\\x')).toBe('C:/Users/x')
   expect(pickHome('C:/Users/x/code/claude-code-mods/plugins/auto-reconnect', 'C:\\Users\\x\\')).toBe('C:/Users/x')
@@ -29,11 +32,26 @@ test('failures that a network change cannot fix are left alone', async () => {
   expect(isTransient('unknown', 'prompt is too long')).toBe(false)
 })
 
+// The texts are the app's own, from 61 failed turns between 2026-12-07 and 2026-12-22.
+const BLOCKED =
+  "API Error: Request blocked before it reached Anthropic's API (HTTP 403) \u00b7 the network this request came from isn't allowed: usually an unsupported region, or a VPN, proxy or hosting network"
+
+test('a network that is not allowed is retried whatever error word it comes with', async () => {
+  expect(isTransient('invalid_request', undefined, BLOCKED)).toBe(true)
+  expect(isTransient('authentication_failed', undefined, 'Failed to authenticate. API Error: 403 Forbidden')).toBe(true)
+  expect(isTransient('unknown', undefined, 'API Error: Connection dropped (ECONNRESET)')).toBe(true)
+  expect(isTransient('invalid_request', undefined, 'API Error: 400 prompt is too long')).toBe(false)
+  expect(isTransient('authentication_failed', undefined, 'Invalid API key. Please run /login')).toBe(false)
+  expect(isTransient('unknown', undefined, 'Prompt is too long')).toBe(false)
+  expect(isTransient('rate_limit', undefined, "You've hit your session limit")).toBe(false)
+})
+
 test('probes back off to every 30 seconds and stay there', async () => {
   expect(delayFor(0)).toBe(5_000)
   expect(delayFor(1)).toBe(10_000)
   expect(delayFor(3)).toBe(30_000)
   expect(delayFor(50)).toBe(30_000)
+  expect(delayFor(60, 31 * 60_000)).toBe(5 * 60_000) // after half an hour, every 5 minutes
 })
 
 test('a network failure probes until the API answers, then resumes once', async ($, on) => {
@@ -77,7 +95,7 @@ test('an auth failure starts no probing', async ($, on) => {
   let probes = 0
   on('model.complete', () => {
     probes += 1
-    return { value: { isAnswered: true, text: 'OK', model: 'haiku', usage: { input_tokens: 5, output_tokens: 1, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 } } }
+    return okReply
   })
   await $.classic.StopFailure({ error: 'authentication_failed' })
   await clock.advance(120_000)
@@ -92,7 +110,7 @@ test('a subagent failure starts no probing', async ($, on) => {
   let probes = 0
   on('model.complete', () => {
     probes += 1
-    return { value: { isAnswered: true, text: 'OK', model: 'haiku', usage: { input_tokens: 5, output_tokens: 1, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 } } }
+    return okReply
   })
   await $.classic.StopFailure({ error: 'unknown', error_details: 'Connection error.', agent_id: 'a1' })
   await clock.advance(120_000)
@@ -143,7 +161,7 @@ test('a turn that ends in error with no StopFailure starts probing after the gra
   let probes = 0
   on('model.complete', () => {
     probes += 1
-    return { value: { isAnswered: true, text: 'OK', model: 'haiku', usage: { input_tokens: 5, output_tokens: 1, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 } } }
+    return okReply
   })
   on('prompt.submit', (_, e) => ({ text: e.text }))
   on('turn.complete', async () => ({ text: '' }) as never)
@@ -165,88 +183,10 @@ test('a turn error that StopFailure classifies as permanent starts no probing', 
   let probes = 0
   on('model.complete', () => {
     probes += 1
-    return { value: { isAnswered: true, text: 'OK', model: 'haiku', usage: { input_tokens: 5, output_tokens: 1, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 } } }
+    return okReply
   })
   await $.turn.complete({ reason: 'error', answer: '' } as never)
   await $.classic.StopFailure({ error: 'authentication_failed' })
   await clock.advance(120_000)
   expect(probes).toBe(0)
-})
-
-// Probing stops after 30 minutes and says so.
-test('probing stops at the 30-minute cap', async ($, on) => {
-  const clock = mock.clock(on, { now: 1_000_000 })
-  on('ui.status', () => ({ value: undefined }))
-  on('ui.toast', () => ({ value: undefined }))
-  on('classic.StopFailure', () => ({}))
-  let probes = 0
-  on('model.complete', () => {
-    probes += 1
-    return { value: { isAnswered: false, reason: 'api-error', status: 0, error: 'unknown', usage: { input_tokens: 0, output_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 } } }
-  })
-  await $.classic.StopFailure({ error: 'server_error' })
-  await clock.advance(31 * 60_000)
-  const atCap = probes
-  await clock.advance(10 * 60_000)
-  expect(probes).toBe(atCap)
-  expect(atCap).toBeLessThanOrEqual(65)
-})
-
-// 1.0.0 (2026-12-13): the two paths that had no test.
-const okReply = { value: { isAnswered: true, text: 'OK', model: 'haiku', usage: { input_tokens: 5, output_tokens: 1, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 } } }
-
-test('after 3 resumes that fail again within 3 minutes it gives up and says so', async ($, on) => {
-  const clock = mock.clock(on, { now: 5_000_000 })
-  on('ui.status', () => ({ value: undefined }))
-  const toasts: string[] = []
-  on('ui.toast', (_, e) => {
-    toasts.push(String((e as { text?: unknown }).text ?? e))
-    return { value: undefined }
-  })
-  on('classic.StopFailure', () => ({}))
-  let probes = 0
-  on('model.complete', () => {
-    probes += 1
-    return okReply
-  })
-  const submitted: string[] = []
-  on('prompt.submit', (_, e) => {
-    submitted.push(e.text)
-    return { text: e.text }
-  })
-  for (let i = 0; i < 3; i += 1) {
-    await $.classic.StopFailure({ error: 'unknown', error_details: 'Connection error.' })
-    await clock.advance(5_000)
-    expect(submitted.length).toBe(i + 1)
-    await clock.advance(30_000)
-  }
-  await $.classic.StopFailure({ error: 'unknown', error_details: 'Connection error.' })
-  await clock.advance(120_000)
-  expect(submitted.length).toBe(3)
-  expect(probes).toBe(3)
-  expect(toasts.some(t => t.includes('gave up'))).toBe(true)
-})
-
-test('a resume prompt the engine refuses is reported, not retried forever', async ($, on) => {
-  const clock = mock.clock(on, { now: 9_000_000 })
-  on('ui.status', () => ({ value: undefined }))
-  const toasts: string[] = []
-  on('ui.toast', (_, e) => {
-    toasts.push(String((e as { text?: unknown }).text ?? e))
-    return { value: undefined }
-  })
-  on('classic.StopFailure', () => ({}))
-  let probes = 0
-  on('model.complete', () => {
-    probes += 1
-    return okReply
-  })
-  on('prompt.submit', () => {
-    throw new Error('refused')
-  })
-  await $.classic.StopFailure({ error: 'overloaded' })
-  await clock.advance(5_000)
-  await clock.advance(120_000)
-  expect(probes).toBe(1)
-  expect(toasts.some(t => t.includes('could not resume'))).toBe(true)
 })

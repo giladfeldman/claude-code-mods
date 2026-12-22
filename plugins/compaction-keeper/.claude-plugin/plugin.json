@@ -1,6 +1,6 @@
 {
   "name": "compaction-keeper",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "description": "Tells Claude Code's summariser what every compaction must keep (goal, decisions, verified work, next steps, your state file), tells Claude afterwards that the chat was compacted, and can warn Claude before an automatic compaction.",
   "author": { "name": "Gilad Feldman" },
   "license": "AGPL-3.0-only",

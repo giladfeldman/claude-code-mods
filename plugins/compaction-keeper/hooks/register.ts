@@ -7,6 +7,7 @@ import {
   CORE_INSTRUCTIONS,
   DEFAULTS,
   expandPath,
+  changeShared,
   homeFromRoot,
   knownTokens,
   type LogFields,
@@ -24,7 +25,7 @@ import {
   type WindowInfo,
 } from './logic'
 
-// compaction-keeper 1.0.1: tells Claude Code's summariser what a compaction must keep (and
+// compaction-keeper: tells Claude Code's summariser what a compaction must keep (and
 // hands it the state file), tells Claude afterwards that the chat was compacted, and (opt-in)
 // warns Claude shortly before an automatic compaction, after tool steps as well as at turn end.
 // It never blocks or vetoes a compaction: another hook that holds one back is left to do so.
@@ -81,6 +82,13 @@ async function logPath($: $T): Promise<string> {
 
 let logChain: Promise<void> = Promise.resolve()
 
+async function readShared($: $T, path: string): Promise<{ version: number; text: string }> {
+  if (!(await $.fs.exists(path))) return { version: 0, text: '' }
+  const { version } = await $.fs.stat(path) // before the text: a change in between is then noticed
+  if (version === undefined) throw new Error('no file version')
+  return { version, text: String(await $.fs.read(path)) }
+}
+
 /** Appends one line; calls run one after another. Never throws. */
 function log($: $T, f: LogFields): Promise<void> {
   logChain = logChain.then(async () => {
@@ -93,8 +101,15 @@ function log($: $T, f: LogFields): Promise<void> {
       } catch {
         session = ''
       }
-      const old = (await $.fs.exists(path)) ? String(await $.fs.read(path)) : ''
-      await $.fs.write(path, appendLog(old, logLine(await now($), { session, ...f })))
+      const line = logLine(await now($), { session, ...f })
+      await changeShared(
+        {
+          read: () => readShared($, path),
+          write: async (text, ifVersion) => (await $.fs.write(path, text, { ifVersion })).isSet,
+          sleep: ms => $.clock.sleep(ms),
+        },
+        old => appendLog(old, line),
+      )
     } catch {
       // Logging never breaks anything.
     }
@@ -222,7 +237,7 @@ async function statePath($: $T): Promise<string> {
 
 
 /** The block this mod adds to a compaction's instructions; core alone if anything fails. */
-async function ours($: $T): Promise<{ text: string; note?: string }> {
+async function ours($: $T, reserved: number): Promise<{ text: string; note?: string }> {
   try {
     const path = await statePath($)
     const state = path ? await readText($, path) : null
@@ -234,7 +249,7 @@ async function ours($: $T): Promise<{ text: string; note?: string }> {
       if (extra === null) note = `extra instructions file not found: ${p}`
     }
     if (settings.stateFile && state === null) note = [note, `state file not found: ${path || settings.stateFile}`].filter(Boolean).join('; ')
-    const built = buildInstructions({ statePath: path, state, extra })
+    const built = buildInstructions({ statePath: path, state, extra, reserved })
     if (built.stateTrimmed) note = [note, `state file trimmed to ${built.stateChars} chars`].filter(Boolean).join('; ')
     return { text: built.text, note }
   } catch (err) {
@@ -327,12 +342,19 @@ export const register: Register = (on, options) => {
   on('session.compact', async ($, e, next) => {
     if (await isSwitchedOff($)) return next(e)
     const { tokens } = await contextTokens($)
-    const block = await ours($)
     const given = typeof e.instructions === 'string' ? e.instructions.trim() : ''
+    const block = await ours($, given ? given.length + 2 : 0)
     const instructions = given ? `${given}\n\n${block.text}` : block.text
     await log($, { event: 'pre', tokens, trigger: e.trigger, sent: block.text.length, note: [e.agentId ? `agent ${e.agentId}` : '', block.note ?? ''].filter(Boolean).join('; ') })
 
-    const r = await next({ ...e, instructions })
+    let r: SessionCompactResult
+    try {
+      r = await next({ ...e, instructions })
+    } catch (err) {
+      // A cut connection ends a compaction here. Nothing was compacted, so nothing is counted; it can run again.
+      await log($, { event: 'error', tokens, trigger: e.trigger, note: `compaction failed: ${ms(err)}` })
+      throw err
+    }
 
     try {
       if (r.skip !== undefined) {

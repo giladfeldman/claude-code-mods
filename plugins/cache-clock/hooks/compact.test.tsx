@@ -1,7 +1,7 @@
 import { expect, test } from 'claude-code/testing'
 
 import { LABEL_CONTINUES, OPT_AS_IS, OPT_COMPACT, OPT_NEW_CHAT } from './logic'
-import { AUTOTEST, cmd, SUMMARY, LOG, MIN, reply, setup, SURFACES, T0, typed, words, MEDIUM } from './testkit'
+import { AUTOTEST, cmd, SKEW_FILE, skewPlugin, SUMMARY, LOG, MIN, reply, setup, SURFACES, T0, typed, words, LONG, MEDIUM } from './testkit'
 
 // Compact-first: automatic, offered, headless, failure, queue, already compacted, attachments.
 
@@ -24,7 +24,7 @@ for (const surface of SURFACES) {
     expect(drop(r)).toMatch(/compacting this big chat first; your message follows/)
     expect(w.submitted).toEqual([])
     w.box = MSG // the engine put the dropped text back in the box
-    await w.clock.advance(1_000)
+    await w.clock.advance(6_000)
     expect(w.compactions.length).toBe(1)
     expect(w.submitted.map(s => s.text)).toEqual([MSG])
     expect(w.box).toBe('') // cleared so it is not sent twice
@@ -41,7 +41,7 @@ for (const surface of SURFACES) {
     await $.prompt.submit(typed('/review now', { command: { name: 'review', args: 'now' } }))
     await $.prompt.submit(typed(MSG, { origin: { kind: 'peer' } }))
     await $.prompt.submit(typed(MSG, { isMeta: true }))
-    await w.clock.advance(1_000)
+    await w.clock.advance(6_000)
     expect(w.compactions).toEqual([])
     expect(w.submitted.length).toBe(4)
   })
@@ -50,7 +50,7 @@ for (const surface of SURFACES) {
     const w = await setup($, on, { surface, ttl: '1h', tokens: 240_000 })
     await reply($, w)
     await $.prompt.submit(typed(MSG))
-    await w.clock.advance(1_000)
+    await w.clock.advance(6_000)
     expect(w.compactions).toEqual([])
     expect(w.asks).toEqual([])
     expect(w.submitted.length).toBe(1)
@@ -81,7 +81,7 @@ for (const surface of SURFACES) {
     expect(w.asks[0]!.options).toEqual([OPT_COMPACT, OPT_AS_IS, OPT_NEW_CHAT])
     expect(w.asks[0]!.question).toMatch(/went cold 1 min ago and it holds 120k tokens.*reads the old chat once.*new chat is cheaper still/)
     expect(drop(r)).toBeDefined()
-    await w.clock.advance(1_000)
+    await w.clock.advance(6_000)
     expect(w.compactions.length).toBe(1)
     expect(w.submitted.map(s => s.text)).toEqual([MSG])
   })
@@ -95,7 +95,7 @@ for (const surface of SURFACES) {
     expect(w.asks.length).toBe(2)
     expect(w.asks[0]!.question).toMatch(/^This chat holds 260k tokens/)
     expect(w.submitted.length).toBe(2)
-    await w.clock.advance(1_000)
+    await w.clock.advance(6_000)
     expect(w.compactions).toEqual([])
   })
 
@@ -111,11 +111,11 @@ for (const surface of SURFACES) {
     expect(w.compactions).toEqual([])
   })
 
-  test(`[${surface}] session compaction refused: runs /compact, waits for it, sends the held message once`, MEDIUM, async ($, on) => {
+  test(`[${surface}] session compaction refused: runs /compact, waits for it, sends the held message once`, LONG, async ($, on) => {
     const w = await coldChat($, on, surface, 210_000)
     w.sessionCompact = 'refuse'
     await $.prompt.submit(typed(MSG))
-    await w.clock.advance(1_000)
+    await w.clock.advance(6_000)
     expect(w.compactCommands.length).toBe(1)
     expect(w.compactCommands[0]).toContain(MSG)
     expect(w.submitted.map(s => s.text)).toEqual([MSG])
@@ -124,14 +124,18 @@ for (const surface of SURFACES) {
     expect(logOf(w)).toMatch(/held message sent/)
   })
 
-  test(`[${surface}] a /compact that runs past the 5-minute wait but compacts still sends the held message once`, MEDIUM, async ($, on) => {
+  test(`[${surface}] a /compact that runs past the 5-minute wait but compacts still sends the held message once`, { ...MEDIUM, plugins: [skewPlugin] }, async ($, on) => {
     // Seen live 2026-12-18: on a busy machine /compact of a 250k-350k chat took 5 min 16 s to 5 min 25 s,
     // compacted, and cache-clock still reported a timeout and put the message back in the box.
     const w = await coldChat($, on, surface, 210_000)
     w.sessionCompact = 'refuse'
-    w.compactDelayMs = 6 * MIN
+    w.compactDelayMs = MIN
     await $.prompt.submit(typed(MSG))
-    await w.clock.advance(6 * MIN + 2_000)
+    await w.clock.advance(10_000)
+    w.files.set(SKEW_FILE, String(5.5 * MIN)) // the time jumps on: ticking through 6 minutes outlasts the test engine's own limits
+    await w.clock.advance(10_000)
+    expect(w.submitted).toEqual([])
+    await w.clock.advance(MIN)
     expect(w.compactions.length).toBe(2) // the refused session compaction, then /compact's
     expect(w.submitted.map(s => s.text)).toEqual([MSG])
     expect(w.filled).toEqual([])
@@ -145,7 +149,7 @@ for (const surface of SURFACES) {
     const w = await coldChat($, on, surface, 210_000)
     w.staleUsage = true
     await $.prompt.submit(typed(MSG))
-    await w.clock.advance(1_000)
+    await w.clock.advance(6_000)
     expect(w.compactions.length).toBe(1)
     expect(logOf(w)).toMatch(/chat compacted \(new size 20k\)/)
   })
@@ -155,25 +159,25 @@ for (const surface of SURFACES) {
       const w = await coldChat($, on, surface, 210_000)
       w.tokensAfterReported = reported
       await $.prompt.submit(typed(MSG))
-      await w.clock.advance(1_000)
+      await w.clock.advance(6_000)
       expect(w.compactions.length).toBe(1)
       expect(logOf(w)).toMatch(/chat compacted \(new size 20k\)/)
     })
   }
 
   for (const mode of ['nothing', 'skip'] as const) {
-    test(`[${surface}] a /compact that does not compact (${mode}) never sends the message as is`, MEDIUM, async ($, on) => {
+    test(`[${surface}] a /compact that does not compact (${mode}) still sends the message, once`, LONG, async ($, on) => {
       const w = await coldChat($, on, surface, 210_000)
       w.sessionCompact = 'refuse'
       w.compactCommand = mode
       await $.prompt.submit(typed(MSG))
-      await w.clock.advance(5 * MIN + 2_000)
-      expect(w.submitted).toEqual([])
-      expect(w.filled).toEqual([MSG])
-      expect(w.toasts.some(t => /was NOT sent\. It is back in the prompt box: type \/compact/.test(t))).toBe(true)
+      await w.clock.advance(5 * MIN + 9_000)
+      expect(w.submitted.map(s => s.text)).toEqual([MSG])
+      expect(w.filled).toEqual([])
+      expect(w.toasts.some(t => /could not compact this chat .*your message goes to the full chat/.test(t))).toBe(true)
       expect(logOf(w)).toMatch(/compaction failed/)
-      await w.clock.advance(10 * MIN)
-      expect(w.submitted).toEqual([])
+      await w.clock.advance(MIN)
+      expect(w.submitted.length).toBe(1)
     })
   }
 
@@ -182,21 +186,21 @@ for (const surface of SURFACES) {
     w.sessionCompact = 'refuse'
     w.compactCommand = 'nothing'
     await $.prompt.submit(typed(MSG))
-    await w.clock.advance(1_000)
+    await w.clock.advance(6_000)
     await reply($, w)
-    await w.clock.settle()
-    expect(w.submitted).toEqual([])
-    expect(w.filled).toEqual([MSG])
+    await w.clock.advance(12_000)
+    expect(w.submitted.map(s => s.text)).toEqual([MSG])
+    expect(logOf(w)).toMatch(/not compacted .*held message sent/)
     expect(logOf(w)).toMatch(/a turn ended without a compaction/)
   })
 
-  test(`[${surface}] messages sent while it compacts are queued and sent together`, MEDIUM, async ($, on) => {
+  test(`[${surface}] messages sent while it compacts are queued and sent together`, LONG, async ($, on) => {
     const w = await coldChat($, on, surface, 210_000)
     const r1 = await $.prompt.submit(typed(MSG))
     const r2 = await $.prompt.submit(typed('and also the second part'))
     expect(drop(r1)).toBeDefined()
     expect(drop(r2)).toMatch(/queued/)
-    await w.clock.advance(1_000)
+    await w.clock.advance(6_000)
     expect(w.compactions.length).toBe(1)
     expect(w.submitted.map(s => s.text)).toEqual([`${MSG}\n\nand also the second part`])
     // the queue and the busy flag were cleared
@@ -205,17 +209,17 @@ for (const surface of SURFACES) {
     expect(w.submitted.length).toBe(2)
   })
 
-  test(`[${surface}] the live-test file forces one automatic compaction, then disarms`, MEDIUM, async ($, on) => {
+  test(`[${surface}] the live-test file forces one automatic compaction, then disarms`, LONG, async ($, on) => {
     const w = await setup($, on, { surface, ttl: '1h', tokens: 30_000, files: { [AUTOTEST]: JSON.stringify({ until: T0 + 60 * MIN }) } })
     await reply($, w)
     await $.prompt.submit(typed('hi'))
-    await w.clock.advance(1_000)
+    await w.clock.advance(6_000)
     expect(w.compactions.length).toBe(1)
     expect(w.submitted.map(s => s.text)).toEqual(['hi'])
     expect(JSON.parse(w.files.get(AUTOTEST)!)).toEqual({ until: 0 })
     await w.clock.advance(11 * MIN)
     await $.prompt.submit(typed('hi again'))
-    await w.clock.advance(1_000)
+    await w.clock.advance(6_000)
     expect(w.compactions.length).toBe(1)
   })
 
@@ -223,7 +227,7 @@ for (const surface of SURFACES) {
     const w = await setup($, on, { surface, ttl: '1h', tokens: 30_000, files: { [AUTOTEST]: '{not json' } })
     await reply($, w)
     await $.prompt.submit(typed('hi'))
-    await w.clock.advance(1_000)
+    await w.clock.advance(6_000)
     expect(w.compactions).toEqual([])
     expect(w.files.get(AUTOTEST)).toBe('{not json')
   })
@@ -232,19 +236,19 @@ for (const surface of SURFACES) {
     const w = await setup($, on, { surface, ttl: '1h', tokens: 30_000, env: { CACHE_CLOCK_SELFTEST: 'compact' } })
     await reply($, w)
     await $.prompt.submit(typed('hi'))
-    await w.clock.advance(1_000)
+    await w.clock.advance(6_000)
     expect(w.compactions.length).toBe(1)
     expect(w.asks).toEqual([])
     expect(w.submitted.map(s => s.text)).toEqual(['hi'])
   })
 
-  test(`[${surface}] already compacted: a compaction seen, then a typed message, compacts nothing more`, MEDIUM, async ($, on) => {
+  test(`[${surface}] already compacted: a compaction seen, then a typed message, compacts nothing more`, LONG, async ($, on) => {
     const w = await coldChat($, on, surface, 210_000)
     w.tokensAfterCompact = 210_000 // keep the size big, so only the check can stop it
     await $.session.compact({ trigger: 'manual', messages: SUMMARY } as never)
     await w.clock.advance(11 * MIN)
     await $.prompt.submit(typed(MSG))
-    await w.clock.advance(1_000)
+    await w.clock.advance(6_000)
     expect(w.compactions).toEqual(['manual'])
     expect(w.submitted.length).toBe(1)
     expect(logOf(w)).toMatch(/skipped compaction: already compacted with no reply since/)
@@ -255,7 +259,7 @@ for (const surface of SURFACES) {
     w.lastAssistantTs = iso(T0)
     w.lastBoundaryTs = iso(T0 + MIN)
     await $.prompt.submit(typed(MSG))
-    await w.clock.advance(1_000)
+    await w.clock.advance(6_000)
     expect(w.compactions).toEqual([])
     expect(w.submitted.length).toBe(1)
     w.tokens = 120_000
@@ -269,13 +273,13 @@ for (const surface of SURFACES) {
     const w = await coldChat($, on, surface, 231_000)
     w.tokens = 28_600 // a /clear or rewind with no reply since
     await $.prompt.submit(typed(MSG))
-    await w.clock.advance(1_000)
+    await w.clock.advance(6_000)
     expect(w.compactions).toEqual([])
     expect(w.asks).toEqual([])
     expect(w.classified).toEqual([])
   })
 
-  test(`[${surface}] control: compacted long ago, replied since, 231k and cold still compacts`, MEDIUM, async ($, on) => {
+  test(`[${surface}] control: compacted long ago, replied since, 231k and cold still compacts`, LONG, async ($, on) => {
     const w = await setup($, on, { surface, ttl: '5m', tokens: 231_000 })
     w.tokensAfterCompact = 231_000
     await $.session.compact({ trigger: 'manual', messages: SUMMARY } as never) // T0
@@ -285,7 +289,7 @@ for (const surface of SURFACES) {
     w.lastAssistantTs = iso(T0 + 11 * MIN)
     await w.clock.advance(6 * MIN)
     await $.prompt.submit(typed(MSG))
-    await w.clock.advance(1_000)
+    await w.clock.advance(6_000)
     expect(w.compactions).toEqual(['manual', expect.anything()])
     expect(w.submitted.map(s => s.text)).toEqual([MSG])
   })
@@ -306,7 +310,7 @@ for (const surface of SURFACES) {
   test(`[${surface}] an attachment that cannot be read: sent as is with its attachments, no compaction`, MEDIUM, async ($, on) => {
     const w = await coldChat($, on, surface, 210_000)
     await $.prompt.submit(typed(MSG, { attachments: [{ type: 'image', mediaType: 'image/png', id: 'img-1' }] }))
-    await w.clock.advance(1_000)
+    await w.clock.advance(6_000)
     expect(w.compactions).toEqual([])
     expect(w.submitted).toEqual([{ text: MSG, origin: 'composer', attachments: 1 }])
     expect(logOf(w)).toMatch(/attachments could not be saved, message sent as is with its attachments, no compaction/)

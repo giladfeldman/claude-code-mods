@@ -108,9 +108,9 @@ export function cases(surface: (typeof SURFACES)[number]): void {
   test(`[${surface}] a failed pilot ping is logged with its error`, LONG, async ($, on) => {
     const w = await setup($, on, { surface, ttl: '1h' })
     await reply($, w)
-    w.forkImpl = () => ({ isAnswered: false, reason: 'api-error', status: 500, usage: { input_tokens: 0, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 } })
+    w.forkImpl = () => ({ isAnswered: false, reason: 'api-error', status: 400, usage: { input_tokens: 0, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 } })
     await w.clock.advance(50 * MIN)
-    expect(w.jsonl[1]).toMatchObject({ ev: 'ping', n: 1, read: 0, error: 'api error 500' })
+    expect(w.jsonl[1]).toMatchObject({ ev: 'ping', n: 1, read: 0, error: 'api error 400' })
     await w.clock.advance(41_000)
     expect(w.jsonl.filter(l => l.ev === 'ping').length).toBe(3)
     expect(w.jsonl[w.jsonl.length - 1]).toMatchObject({ ev: 'stop', pings: 3 })

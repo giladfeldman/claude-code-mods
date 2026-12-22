@@ -63,6 +63,18 @@ export type CacheClockView = {
   off: boolean
   demo: boolean
   working: boolean
+  /** A message waits for a compaction; null when none does. */
+  hold: CacheClockHold | null
+}
+
+export type CacheClockHold = {
+  /** What the wait is for: the compaction, the connection, or the app to take the message. */
+  phase: 'compacting' | 'offline' | 'sending'
+  since: number
+  now: number
+  /** The start of the held message, and how many messages are held. */
+  text: string
+  count: number
 }
 
 declare module 'claude-code' {

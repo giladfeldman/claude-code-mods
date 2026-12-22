@@ -10,6 +10,7 @@ export const T0 = 1_765_620_000_000
 export const LOG = `${HOME}/.claude/mods-logs/cache-clock.log`
 export const SWITCHES = `${HOME}/.claude/mods/switches.json`
 export const AUTOTEST = `${HOME}/.claude/mods-logs/cache-clock-autotest-${SID}.json`
+export const HELD = `${HOME}/.claude/cache-clock-held/${SID}.json`
 export const SURFACES = ['terminal', 'desktop'] as const
 export type Surface = (typeof SURFACES)[number]
 
@@ -18,9 +19,14 @@ export const SUMMARY = [{ role: 'user', text: 'Summary of the chat so far.', too
 
 export const MIN = 60_000
 export const HOUR = 60 * MIN
+/** How far apart the mod's ticks are while a test skips 2 minutes or more. */
+const COARSE_MS = 5_000
 /** Simulated-time tests that pass in 1.7 s (median) to 5 s (max) on a loaded machine, 2026-12-17; the default 5 s cut them off. */
 export const MEDIUM = { timeoutMs: 30_000 }
-/** For tests that advance the mocked clock by hours (one tick a second). */
+/**
+ * For tests that advance the mocked clock by 10 minutes or more (one tick a second). Measured on a crowded
+ * machine 2026-12-22: about 23 ms a tick, so 45 simulated minutes took 63 s.
+ */
 export const LONG = { timeoutMs: 120_000 }
 /** For the 10-hour pilot runs (~36,000 ticks): measured near 120 s on Claude Code 2.1.348. */
 export const VERY_LONG = { timeoutMs: 360_000 }
@@ -34,6 +40,9 @@ export type Usage = { input_tokens: number; output_tokens: number; cache_read_in
 export type World = {
   clock: MockClock
   files: Map<string, string>
+  versions: Map<string, number>
+  /** Another chat's line, written to the log just before the mod's next write to it. */
+  rival: string
   store: Map<string, unknown>
   toasts: string[]
   /** Each fork call's time. */
@@ -48,6 +57,8 @@ export type World = {
   box: string
   asks: { question: string; header?: string; options: string[] }[]
   answers: (string | null)[]
+  /** How long the person leaves a question open. */
+  askDelayMs: number
   classifyAnswer: string | undefined
   classified: string[]
   /** The live context size the engine reports. */
@@ -77,6 +88,29 @@ export type World = {
   tokensAfterReported: 'number' | 'missing' | 'zero'
   compactCommands: string[]
   compactions: string[]
+  /** How long the app takes to accept the mod's own message (seen live 2026-12-22: 1 to 5 s). */
+  submitDelayMs: number
+  /** Another mod stops the person's message with this reason. */
+  refusePerson: string
+  /** The app refuses the mod's own message with this reason. */
+  refuseOwnSubmit: string
+  /** How long the prompt box takes to accept text. */
+  fillDelayMs: number
+  /** How many more of the mod's own messages the app refuses before it takes one (0: see refuseOwnSubmit). */
+  refuseTimes: number
+  /** The prompt box takes nothing (a chat that is not on screen). */
+  boxGone: boolean
+  /** How many more compactions the connection cuts off, with what the engine says then (measured 2026-12-22). */
+  cutCompactions: number
+  cutText: string
+  /** A cut compaction also ends a turn, with no size to report (seen live 2026-12-22). */
+  cutEndsTurn: boolean
+  /** The network is down until this time: the mod's connection check gets no answer. */
+  downUntil: number
+  /** The connection check never settles at all. */
+  probeHangs: boolean
+  probes: number[]
+  statuses: (string | undefined)[]
   /** The person's /compact comes back skipped by a hook. */
   skipManual: boolean
   turn: number
@@ -90,6 +124,8 @@ export type Options = {
   store?: Record<string, unknown>
   env?: Record<string, string>
   now?: number
+  lastAssistantTs?: string
+  lastBoundaryTs?: string
 }
 
 export const okFork = (read: number, write = 0): ForkResult => ({
@@ -108,7 +144,20 @@ export const failFork: ForkResult = {
 type $T = Parameters<TestBody>[0]
 
 export async function setup($: $T, on: On, o: Options): Promise<World> {
-  const raw = mock.clock(on, { now: o.now ?? T0 })
+  // Steps of 2 minutes or more tick every 5 seconds (on the 5-second marks from the start) instead of every
+  // second, save for their last 5: a tick costs about 23 ms on a crowded machine (2026-12-22), and the 10-hour
+  // runs then outlast the test engine's 10-minute limit. Everything the mod times falls on such a mark.
+  let isCoarse = false
+  const start = o.now ?? T0
+  type Every = (x: unknown, e: { ms: number }, next: unknown) => unknown
+  const coarseOn = ((event: string, hook: Every) =>
+    (on as unknown as (event: string, hook: Every) => unknown)(
+      event,
+      event !== 'clock.every'
+        ? hook
+        : (x, e, next) => hook(x, isCoarse && e.ms < COARSE_MS ? { ...e, ms: COARSE_MS - ((raw.now() - start) % COARSE_MS) } : e, next),
+    )) as unknown as On
+  const raw: MockClock = mock.clock(coarseOn, { now: start })
   // advance() resolves at most 10,000 waits per call; one tick a second plus the 3 s switch
   // poll needs steps of at most 30 minutes.
   const clock: MockClock = {
@@ -117,13 +166,18 @@ export async function setup($: $T, on: On, o: Options): Promise<World> {
     settle: () => raw.settle(),
     sleep: ms => raw.sleep(ms),
     advance: async ms => {
-      for (let left = ms; left > 0; left -= 30 * 60_000) await raw.advance(Math.min(left, 30 * 60_000))
-      if (ms <= 0) await raw.advance(ms)
+      const quick = ms >= 2 * MIN ? ms - COARSE_MS : 0
+      isCoarse = quick > 0
+      for (let left = quick; left > 0; left -= 30 * MIN) await raw.advance(Math.min(left, 30 * MIN))
+      isCoarse = false
+      await raw.advance(ms - quick)
     },
   }
   const w: World = {
     clock,
     files: new Map(Object.entries(o.files ?? {})),
+    versions: new Map(),
+    rival: '',
     store: new Map(Object.entries(o.store ?? {})),
     toasts: [],
     forks: [],
@@ -135,12 +189,13 @@ export async function setup($: $T, on: On, o: Options): Promise<World> {
     box: '',
     asks: [],
     answers: [],
+    askDelayMs: 0,
     classifyAnswer: 'starts a new task',
     classified: [],
     tokens: o.tokens ?? 50_000,
     ttl: o.ttl === undefined ? '1h' : o.ttl,
-    lastAssistantTs: null,
-    lastBoundaryTs: null,
+    lastAssistantTs: o.lastAssistantTs ?? null,
+    lastBoundaryTs: o.lastBoundaryTs ?? null,
     scans: 0,
     scanError: '',
     scanCrash: '',
@@ -153,6 +208,19 @@ export async function setup($: $T, on: On, o: Options): Promise<World> {
     tokensAfterReported: 'number',
     compactCommands: [],
     compactions: [],
+    submitDelayMs: 0,
+    refuseOwnSubmit: '',
+    refusePerson: '',
+    fillDelayMs: 0,
+    refuseTimes: 0,
+    boxGone: false,
+    cutCompactions: 0,
+    cutEndsTurn: false,
+    cutText: 'Error during compaction: API Error: Connection dropped (ECONNRESET). The response above may be incomplete.',
+    downUntil: 0,
+    probeHangs: false,
+    probes: [],
+    statuses: [],
     skipManual: false,
     turn: 0,
   }
@@ -173,12 +241,35 @@ export async function setup($: $T, on: On, o: Options): Promise<World> {
   const key = (p: string) => p.split('\\').join('/')
   on('fs.exists', (_, e) => ({ value: w.files.has(key(e.path)) }))
   on('fs.read', (_, e) => (w.files.has(key(e.path)) ? { value: w.files.get(key(e.path))! } : { deny: 'ENOENT' }))
+  on('fs.stat', (_, e) => ({ value: { kind: 'file', size: 0, mtimeMs: 0, isLink: false, version: w.versions.get(key(e.path)) ?? 1 } }) as never)
   on('fs.write', (_, e) => {
-    w.files.set(key(e.path), e.base64 !== undefined ? `base64:${e.base64}` : e.text)
-    return { value: undefined }
+    if (w.rival && key(e.path) === LOG) {
+      w.files.set(LOG, `${w.files.get(LOG) ?? ''}${w.rival}\n`)
+      w.versions.set(LOG, (w.versions.get(LOG) ?? 1) + 1)
+      w.rival = ''
+    }
+    const p = key(e.path)
+    const at = w.files.has(p) ? (w.versions.get(p) ?? 1) : 0
+    if (e.ifVersion !== undefined && e.ifVersion !== at) return { value: { isSet: false, version: at } } as never
+    w.files.set(p, e.base64 !== undefined ? `base64:${e.base64}` : e.text)
+    w.versions.set(p, at + 1)
+    return { value: e.ifVersion === undefined ? undefined : { isSet: true, version: at + 1 } } as never
   })
   on('fs.list', () => ({ value: [] }))
-  on('fs.remove', () => ({ value: undefined }))
+  on('fs.remove', (_, e) => {
+    w.files.delete(key(e.path))
+    return { value: undefined }
+  })
+  on('ui.status', (_, e) => {
+    w.statuses.push(e.text)
+    return { value: undefined }
+  })
+  on('model.complete', async () => {
+    w.probes.push(clock.now())
+    if (w.probeHangs) await clock.sleep(400 * HOUR)
+    const usage = { input_tokens: 0, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 }
+    return { value: (clock.now() < w.downUntil ? { isAnswered: false, reason: 'api-error', status: 0, error: 'Connection error.', usage } : { isAnswered: true, text: 'OK', model: 'haiku', usage }) as never }
+  })
   on('session.id', () => ({ value: SID }))
   on('session.info', () => ({ value: { transcriptPath: 'C:/Users/tester/.claude/projects/p/x.jsonl' } }) as never)
   on('session.usage', () => ({ value: { startedAt: 0, context: { tokens: w.tokens, window: 1_000_000 }, rateLimits: [] } }) as never)
@@ -206,24 +297,37 @@ export async function setup($: $T, on: On, o: Options): Promise<World> {
     w.forks.push(clock.now())
     return { value: (await w.forkImpl(w.forks.length)) as never }
   })
-  on('model.classify', (_, e) => {
+  on('model.classify', async (_, e) => {
     w.classified.push(e.text)
+    if (w.probeHangs) await clock.sleep(400 * HOUR)
     return { value: w.classifyAnswer }
   })
-  on('tool.call', { tool: 'AskUserQuestion' }, (_, e) => {
+  on('tool.call', { tool: 'AskUserQuestion' }, async (_, e) => {
+    if (w.askDelayMs > 0) await clock.sleep(w.askDelayMs)
     const q = e.questions[0]!
     w.asks.push({ question: q.question, header: q.header, options: q.options.map(x => x.label) })
     const a = w.answers.shift()
     if (a == null) return { deny: 'The person dismissed the question.' }
     return { result: { questions: e.questions, answers: { [q.question]: a } } } as never
   })
-  on('prompt.fill', (_, e) => {
+  on('prompt.fill', async (_, e) => {
+    if (w.fillDelayMs > 0) await clock.sleep(w.fillDelayMs)
+    if (w.boxGone) return { isFilled: false, refusal: 'no_composer' } as never
     w.filled.push(e.text)
-    w.box = e.text
+    w.box = e.mode === 'append' ? w.box + e.text : e.text
     return { isFilled: true }
   })
   on('prompt.read', () => ({ value: { text: w.box, cursor: 0 } }) as never)
-  on('prompt.submit', (_, e) => {
+  on('prompt.submit', async (_, e) => {
+    if (e.origin.kind === 'plugin') {
+      if (w.submitDelayMs > 0) await clock.sleep(w.submitDelayMs)
+      if (w.refuseOwnSubmit) return { drop: w.refuseOwnSubmit }
+      if (w.refuseTimes > 0) {
+        w.refuseTimes--
+        return { drop: 'busy' }
+      }
+    }
+    if (e.origin.kind !== 'plugin' && w.refusePerson) return { drop: w.refusePerson }
     w.submitted.push({ text: e.text, origin: e.origin.kind, attachments: e.attachments?.length ?? 0 })
     return { text: e.text }
   })
@@ -234,6 +338,10 @@ export async function setup($: $T, on: On, o: Options): Promise<World> {
     if (own && w.sessionCompact === 'refuse') throw new Error('compaction is not available in this app')
     if (own && w.sessionCompact === 'skip') return { skip: 'a hook said no' }
     if (!own && w.skipManual) return { skip: 'a hook said no' }
+    if (w.cutCompactions > 0) {
+      w.cutCompactions--
+      throw new Error(w.cutText)
+    }
     if (!w.staleUsage) w.tokens = w.tokensAfterCompact
     const tokensAfter = w.tokensAfterReported === 'number' ? w.tokensAfterCompact : w.tokensAfterReported === 'zero' ? 0 : undefined
     return { messages: SUMMARY, tokensBefore: 0, tokensAfter } as never
@@ -241,7 +349,18 @@ export async function setup($: $T, on: On, o: Options): Promise<World> {
   on('command.run', { command: 'compact' }, async (_, e) => {
     w.compactCommands.push(e.args)
     if (w.compactDelayMs > 0) await clock.sleep(w.compactDelayMs)
-    if (w.compactCommand === 'compacts') await $.session.compact({ trigger: 'manual', messages: SUMMARY } as never)
+    if (w.compactCommand === 'compacts') {
+      try {
+        await $.session.compact({ trigger: 'manual', messages: SUMMARY } as never)
+      } catch {
+        if (w.cutEndsTurn) {
+          w.tokens = 0
+          await reply($, w)
+          await clock.sleep(2_500) // the command's answer comes after the turn
+        }
+        return { text: w.cutText } // the engine prints the failure as the command's answer
+      }
+    }
     if (w.compactCommand === 'skip') {
       // a hook skips it: the engine raises the compaction and it comes back skipped
       w.skipManual = true

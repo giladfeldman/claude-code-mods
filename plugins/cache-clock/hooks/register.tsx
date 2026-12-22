@@ -1,10 +1,10 @@
 import { atom, read } from 'claude-code'
-import type { EngineInterface, PromptSubmitInput, PromptSubmitResult, Register, Timer } from 'claude-code'
+import type { EngineInterface, ModelForkResult, PromptSubmitInput, PromptSubmitResult, Register, Timer } from 'claude-code'
 
-import type { CacheClockClock, CacheClockMode, CacheClockView, CacheClockWarm } from '../types'
+import type { CacheClockClock, CacheClockHold, CacheClockMode, CacheClockView, CacheClockWarm } from '../types'
 import * as L from './logic'
 
-// cache-clock 1.0.0: a live countdown until this chat's prompt cache goes cold, keep warm
+// cache-clock: a live countdown until this chat's prompt cache goes cold, keep warm
 // (manual, auto, and a silent 8-hour pilot on 1-hour caches), and compact-first for big
 // cold chats. Module variables are the working copy; $.state mirrors them for the band.
 
@@ -16,7 +16,7 @@ const VIEW = { plugin: 'cache-clock', key: 'view' } as const
 
 const clockAtom = atom(CLOCK, L.emptyClock())
 const warmAtom = atom(WARM, null)
-const viewAtom = atom(VIEW, { hidden: false, off: false, demo: false, working: false })
+const viewAtom = atom(VIEW, { hidden: false, off: false, demo: false, working: false, hold: null })
 
 const OFF_TEXT = 'cache-clock is switched off for every chat. Turn it on in /mods.'
 const SWITCH_POLL_MS = 3_000
@@ -29,7 +29,7 @@ let home = ''
 let sid = ''
 let clock: CacheClockClock = L.emptyClock()
 let warm: CacheClockWarm | null = null
-let view: CacheClockView = { hidden: false, off: false, demo: false, working: false }
+let view: CacheClockView = { hidden: false, off: false, demo: false, working: false, hold: null }
 let autowarm = true
 
 let tickTimer: Timer | null = null
@@ -38,15 +38,34 @@ let lastTickAt = 0
 let tickBusy = false
 /** One ping at a time: set before the fork, released only after its result is saved. */
 let inFlight = false
-let personSincePing = false
-const pingTurns = new Set<string>()
+/** Tools of the main chat that are open right now. */
+let openTools = 0
 
 let lastPersonMsgAt = 0
 let lastCompactionAt = 0
 let compactionRunning = false
 /** Main-chat compactions recorded so far (by the hook or by the mod's own call). */
 let compactionsSeen = 0
-let compactRun: { held: string[]; raw: string[] } | null = null
+/** Main-chat compactions that ended in an error. */
+let compactionsFailed = 0
+type CompactRun = {
+  held: string[]
+  raw: string[]
+  /** Messages of the person that are on their way through this mod's hook right now. */
+  arriving: number
+  /** The chat is compacted and the held text is about to go: a message that arrives now takes it along. */
+  ready: boolean
+  /** Set by the message that took the held text along; true once the two went in together. */
+  joined: Promise<boolean> | null
+  /** The held text has been handed over: a message that arrives now goes out on its own, after it. */
+  sending: boolean
+  /** The held text could not be handed over. */
+  unsent: boolean
+  savedAt: number
+  /** Its file on disk; '' when there is no home folder. */
+  path: string
+}
+let compactRun: CompactRun | null = null
 let waiter: ((outcome: string) => void) | null = null
 
 // ---------------------------------------------------------------- plumbing
@@ -74,6 +93,13 @@ async function resolveHome($: $T): Promise<string> {
   return home
 }
 
+async function readShared($: $T, path: string): Promise<{ version: number; text: string }> {
+  if (!(await $.fs.exists(path))) return { version: 0, text: '' }
+  const { version } = await $.fs.stat(path) // before the text: a change in between is then noticed
+  if (version === undefined) throw new Error('no file version')
+  return { version, text: String(await $.fs.read(path)) }
+}
+
 let logChain: Promise<void> = Promise.resolve()
 
 /** One line in ~/.claude/mods-logs/cache-clock.log (last 200 kept). Never throws. */
@@ -83,8 +109,15 @@ function log($: $T, text: string): Promise<void> {
       const h = await resolveHome($)
       if (!h) return
       const path = `${h}/.claude/mods-logs/cache-clock.log`
-      const old = (await $.fs.exists(path)) ? String(await $.fs.read(path)) : ''
-      await $.fs.write(path, L.appendCapped(old, L.logLine(await nowOf($), sid, text)))
+      const line = L.logLine(await nowOf($), sid, text)
+      await L.changeShared(
+        {
+          read: () => readShared($, path),
+          write: async (all, ifVersion) => (await $.fs.write(path, all, { ifVersion })).isSet,
+          sleep: ms => $.clock.sleep(ms),
+        },
+        old => L.appendCapped(old, line),
+      )
     } catch {
       // logging never breaks anything
     }
@@ -295,9 +328,13 @@ async function tick($: $T): Promise<void> {
     const now = await nowOf($)
     const prev = lastTickAt
     lastTickAt = now
+    if (view.hold) {
+      view = { ...view, hold: { ...view.hold, now } }
+      await publish($, { view: true })
+    }
     if (!needsTick()) return
     if (warm) {
-      const action = L.decideTick({ now, lastTickAt: prev, off: view.off, hidden: view.hidden, autowarm, warm, clock, working: view.working, inFlight })
+      const action = L.decideTick({ now, lastTickAt: prev, off: view.off, hidden: view.hidden, autowarm, warm, clock, working: view.working, inTool: openTools > 0, inFlight })
       if (action.kind === 'stop') await stopWarm($, action.reason.why, { byPerson: false, restart: action.reason.restart })
       else if (action.kind === 'ping') startPing($, now)
     }
@@ -320,30 +357,25 @@ async function tick($: $T): Promise<void> {
 function startPing($: $T, startAt: number): void {
   if (inFlight || !warm) return
   inFlight = true
-  personSincePing = false
   warm = { ...warm, sending: true }
   void publish($, { warm: true })
   void runPing($, startAt, warm.mode, warm.startedAt)
 }
 
-async function forkOutcome($: $T): Promise<L.PingOutcome> {
+/** A ping's outcome. An answer after the 2-minute limit goes to `onLate`: it kept the cache warm all the same. */
+async function forkOutcome($: $T, onLate: (o: L.PingOutcome) => void): Promise<L.PingOutcome> {
   let timer: Timer | null = null
   const timeout = new Promise<'timeout'>(resolve => {
     timer = $.clock.after(L.PING_TIMEOUT_MS, () => resolve('timeout'))
   })
   try {
-    const r = await Promise.race([$.model.fork({ prompt: L.PING_PROMPT }), timeout])
-    if (r === 'timeout') return { kind: 'failed', error: 'no answer within 2 minutes' }
-    const usage = (u: { cache_read_input_tokens: number; cache_creation_input_tokens: number; input_tokens: number; output_tokens: number }) => ({
-      read: u.cache_read_input_tokens || 0,
-      write: u.cache_creation_input_tokens || 0,
-      input: u.input_tokens || 0,
-      out: u.output_tokens || 0,
-    })
-    if (r.isAnswered) return { kind: 'ok', usage: usage(r.usage) }
-    if (r.reason === 'nothing-to-fork') return { kind: 'nothing-to-fork' }
-    if (r.reason === 'empty-reply') return { kind: 'ok', usage: usage(r.usage) }
-    return { kind: 'failed', error: r.reason === 'api-error' ? `api error ${r.status ?? ''}`.trim() : r.reason }
+    const answer = $.model.fork({ prompt: L.PING_PROMPT }).then(forkResult)
+    const r = await Promise.race([answer, timeout])
+    if (r === 'timeout') {
+      answer.then(onLate, () => undefined)
+      return { kind: 'failed', error: 'no answer within 2 minutes' }
+    }
+    return r
   } catch (err) {
     return { kind: 'failed', error: L.errText(err) }
   } finally {
@@ -351,12 +383,46 @@ async function forkOutcome($: $T): Promise<L.PingOutcome> {
   }
 }
 
+function forkResult(r: ModelForkResult): L.PingOutcome {
+  const usage = (u: { cache_read_input_tokens: number; cache_creation_input_tokens: number; input_tokens: number; output_tokens: number }) => ({
+    read: u.cache_read_input_tokens || 0,
+    write: u.cache_creation_input_tokens || 0,
+    input: u.input_tokens || 0,
+    out: u.output_tokens || 0,
+  })
+  if (r.isAnswered) return { kind: 'ok', usage: usage(r.usage) }
+  if (r.reason === 'nothing-to-fork') return { kind: 'nothing-to-fork' }
+  if (r.reason === 'empty-reply') return { kind: 'ok', usage: usage(r.usage) }
+  return { kind: 'failed', error: r.reason === 'api-error' ? `api error ${r.status ?? ''}`.trim() : r.reason }
+}
+
+async function lateAnswer($: $T, outcome: L.PingOutcome, startAt: number, startedAt: number): Promise<void> {
+  try {
+    if (!warm || warm.startedAt !== startedAt) return
+    const applied = L.applyLatePing(warm, clock, outcome, startAt)
+    if (!applied) {
+      if (outcome.kind === 'ok') await log($, `a ping given up after 2 minutes answered late; a newer one had gone out (read ${L.kTokens(outcome.usage.read)})`)
+      return
+    }
+    warm = applied.warm
+    clock = { ...clock, lastReplyEnd: applied.lastReplyEnd }
+    const p = applied.ping
+    if (warm.mode === 'pilot') await pilotLog($, L.evPing(sid, await nowOf($), p, clock.tokens, clock.realReplyEnd))
+    await log($, `ping ${p.n} (${warm.mode}) answered after the 2-minute limit: read ${L.kTokens(p.read)}, write ${L.kTokens(p.write)}; no retry needed`)
+    await publish($, { clock: true, warm: true })
+    if (applied.stop) await stopWarm($, applied.stop.why, { byPerson: false, restart: applied.stop.restart })
+  } catch {
+    // never let a ping throw
+  }
+}
+
 async function runPing($: $T, startAt: number, mode: CacheClockMode, startedAt: number): Promise<void> {
   try {
-    const outcome = await forkOutcome($)
+    const outcome = await forkOutcome($, o => void lateAnswer($, o, startAt, startedAt))
+    const answeredAt = await nowOf($)
     // A run stopped or replaced while the ping was out keeps nothing of it.
     if (!warm || warm.mode !== mode || warm.startedAt !== startedAt) return
-    const applied = L.applyPing(warm, clock, outcome, startAt)
+    const applied = L.applyPing(warm, clock, outcome, startAt, answeredAt)
     warm = applied.warm
     clock = { ...clock, lastReplyEnd: applied.lastReplyEnd }
     const now = await nowOf($)
@@ -377,10 +443,6 @@ async function runPing($: $T, startAt: number, mode: CacheClockMode, startedAt: 
 }
 
 // ---------------------------------------------------------------- replies
-
-function isPingTurn(): boolean {
-  return inFlight && !personSincePing
-}
 
 async function afterReply($: $T): Promise<void> {
   const now = await nowOf($)
@@ -403,7 +465,6 @@ async function afterReply($: $T): Promise<void> {
 
 async function personMessage($: $T): Promise<void> {
   const now = await nowOf($)
-  personSincePing = true
   lastPersonMsgAt = now
   if (warm?.mode === 'manual') {
     await stopWarm($, 'you sent a message', { byPerson: false, restart: 'Press "Keep warm" or type /keepwarm to start it again.' })
@@ -445,6 +506,8 @@ async function coldState($: $T, now: number): Promise<L.ColdState> {
   }
   const live = await liveTokens($)
   const tokens = live ?? clock.tokens
+  // The 60-second demo clock is a picture, not the cache's real length.
+  if (clock.ttlSource === 'demo') ttl = clock.detectedTtlMs ?? L.TTL_5M
   const cold = last > 0 && now - last >= ttl
   return { cold, ageMs: cold ? now - (last + ttl) : 0, tokens }
 }
@@ -501,82 +564,403 @@ async function holdAttachments($: $T, e: PromptSubmitInput): Promise<string[] | 
 }
 
 async function viaCommand($: $T, instructions: string, before: number): Promise<string> {
+  let mine: ((outcome: string) => void) | null = null
   const done = new Promise<string>(resolve => {
+    mine = resolve
     waiter = resolve
   })
-  const poll = $.clock.every(2_000, () => {
-    void liveTokens($).then(t => {
-      if (t !== null && before > 0 && t < before * L.SHRINK_RATIO) settle('shrunk')
-    })
-  })
-  const timeout = $.clock.after(L.COMPACT_WAIT_MS, () => settle('timeout'))
-  try {
-    await $.command.run({ command: 'compact', args: instructions })
-  } catch (err) {
-    settle(`the /compact command failed: ${L.errText(err)}`)
+  // An earlier try's late answer must not end this one.
+  const settle = (outcome: string) => {
+    if (waiter !== mine || !mine) return
+    waiter = null
+    mine(outcome)
   }
+  const began = await nowOf($)
+  let answered = false
+  const failedBefore = compactionsFailed
+  const poll = $.clock.every(2_000, () => {
+    void (async () => {
+      const t = await liveTokens($)
+      // A failed compaction leaves a turn that reports no size: that is not a smaller chat.
+      if (compactionsFailed === failedBefore && t !== null && before > 0 && t < before * L.SHRINK_RATIO) return settle('shrunk')
+      const waited = (await nowOf($)) - began
+      // While the command or the compaction is visibly running there is something to wait for.
+      if (waited >= L.COMPACT_MAX_MS || (waited >= L.COMPACT_WAIT_MS && answered && !compactionRunning)) settle('timeout')
+    })()
+  })
+  $.command.run({ command: 'compact', args: instructions }).then(
+    r => {
+      answered = true
+      const text = String((r as { text?: unknown } | undefined)?.text ?? '')
+      if (L.commandFailed(text)) settle(L.collapse(text).slice(0, 300))
+    },
+    err => {
+      // The call can end before the compaction does; while one is running, that decides.
+      answered = true
+      const why = `the /compact command failed: ${L.errText(err)}`
+      $.clock.after(L.COMMAND_SAYS_MS, () => {
+        if (!compactionRunning) settle(why)
+      })
+    },
+  )
   const outcome = await done
   poll.cancel()
-  timeout.cancel()
   return outcome
+}
+
+// ---------------------------------------------------------------- the held message, kept on disk
+
+let heldChain: Promise<void> = Promise.resolve()
+
+async function heldPath($: $T): Promise<string> {
+  const h = await resolveHome($)
+  return h && sid ? `${h}/.claude/cache-clock-held/${sid}.json` : ''
+}
+
+/** Keeps the run's messages on disk, so a closed app or a restarted mod can still send them. */
+function saveHeld($: $T, run: CompactRun, phase: L.Held['phase']): Promise<void> {
+  const body: L.Held = { savedAt: run.savedAt, phase, held: [...run.held], raw: [...run.raw] }
+  heldChain = heldChain.then(async () => {
+    try {
+      if (run.path) await $.fs.write(run.path, `${JSON.stringify(body)}\n`)
+    } catch (err) {
+      await log($, `held message could not be kept on disk: ${L.errText(err)}`)
+    }
+  })
+  return heldChain
+}
+
+function dropHeld($: $T, path: string): Promise<void> {
+  heldChain = heldChain.then(async () => {
+    try {
+      if (path && (await $.fs.exists(path))) await $.fs.remove(path)
+    } catch {
+      // an old file is pruned after 7 days
+    }
+  })
+  return heldChain
+}
+
+/** Ends a run, unless another has started since. */
+function endRun($: $T, run: CompactRun): void {
+  if (compactRun !== run) return
+  compactRun = null
+  void showHold($, null)
+}
+
+/** The lines above the prompt that say what a held message is waiting for. */
+async function showHold($: $T, phase: CacheClockHold['phase'] | null): Promise<void> {
+  const run = compactRun
+  const now = await nowOf($)
+  const text = L.collapse(run?.raw[0] ?? '')
+  const hold = phase && run ? { phase, since: run.savedAt, now, text: text.length > 90 ? `${text.slice(0, 89)}…` : text, count: run.held.length } : null
+  view = { ...view, hold }
+  await publish($, { view: true })
+}
+
+/**
+ * The compaction is done. The app now lets go of a message typed meanwhile, so wait a moment for it: the two
+ * then go in as one, in order, with nothing refused. True when that happened.
+ */
+async function joinedLate($: $T, run: CompactRun): Promise<boolean> {
+  run.ready = true
+  try {
+    const began = await nowOf($)
+    while (!run.joined) {
+      const waited = (await nowOf($)) - began
+      if (!run.joined && (waited >= L.JOIN_MAX_MS || (waited >= L.JOIN_WAIT_MS && run.arriving === 0))) {
+        // In the same breath as the check: a message a moment later must not take the text along as well.
+        run.ready = false
+        run.sending = true
+        return false
+      }
+      await $.clock.sleep(250)
+    }
+    // The app may never confirm (see sendRun); the message is in its hands by then.
+    return await Promise.race([run.joined, $.clock.sleep(L.SEND_CONFIRM_MS).then(() => true)])
+  } catch {
+    return run.joined !== null // no clock any more: the wait is over
+  }
+}
+
+/** The person's message takes the held text along: one message, theirs last, with its own attachments. */
+async function join($: $T, run: CompactRun, e: PromptSubmitInput, pass: Pass): Promise<PromptSubmitResult> {
+  let done: (ok: boolean) => void = () => undefined
+  run.joined = new Promise(resolve => {
+    done = resolve
+  })
+  try {
+    await saveHeld($, run, 'sending')
+    const r = await pass({ ...e, text: [...run.held, e.text].join('\n\n') })
+    done(r.drop === undefined)
+    return r
+  } catch (err) {
+    done(false)
+    throw err
+  }
+}
+
+/** Empties the prompt box when it still shows a message the mod has just sent. */
+async function clearBox($: $T, texts: readonly string[]): Promise<void> {
+  try {
+    const rest = L.boxWithout((await $.prompt.read()).text, texts)
+    if (rest !== null) await $.prompt.fill({ text: rest, mode: 'replace' })
+  } catch {
+    // nothing to clear
+  }
+}
+
+/** The app puts a stopped message back in the box itself, so the mod's copy can stand next to it: one is enough. */
+async function onceInBox($: $T, text: string): Promise<void> {
+  try {
+    const box = (await $.prompt.read()).text.trim()
+    if (box !== text.trim() && L.boxWithout(box, [text]) === '') await $.prompt.fill({ text, mode: 'replace' })
+  } catch {
+    // it stays as it is
+  }
+}
+
+/**
+ * Puts every held message in the box, with any that arrives while it does so. A chat that is not on
+ * screen has no box to fill: then the message stays on disk and the mod says so. True when the box took it.
+ */
+async function putBack($: $T, run: CompactRun, why: string): Promise<boolean> {
+  let n: number
+  let filled = false
+  // Something the person has typed meanwhile stays, below the message.
+  let draft = ''
+  try {
+    const box = (await $.prompt.read()).text.trim()
+    const rest = L.boxWithout(box, [...run.held, ...run.raw]) ?? box
+    if (rest && ![...run.held, ...run.raw].some(t => t.includes(rest))) draft = rest
+  } catch {
+    draft = ''
+  }
+  do {
+    n = run.held.length
+    try {
+      const text = [...run.held, ...(draft ? [draft] : [])].join('\n\n')
+      filled = (await $.prompt.fill({ text, mode: 'replace' })).isFilled
+    } catch {
+      filled = false
+    }
+  } while (run.held.length !== n)
+  if (filled) {
+    await dropHeld($, run.path)
+    toast($, `${why} Your message was NOT sent. It is back in the prompt box: press Enter to send it.`, 15_000)
+  } else {
+    await saveHeld($, run, 'waiting')
+    await log($, `the prompt box did not take the message; kept in ${run.path}`)
+    toast($, `${why} Your message was NOT sent. It is kept and is tried again when this chat is next opened.`, 15_000)
+  }
+  return filled
+}
+
+/** Hands one text to the app; a refusal is tried again twice. Throws when it is still refused. */
+async function submitText($: $T, text: string): Promise<void> {
+  for (let i = 0; ; i++) {
+    try {
+      const r = await $.prompt.submit({ text, asUser: true })
+      if (r.drop !== undefined) throw new Error(r.drop)
+      return
+    } catch (err) {
+      const wait = L.RESEND_MS[i]
+      if (wait === undefined) throw err
+      await log($, `the app refused the message (${L.errText(err)}); trying again`)
+      await $.clock.sleep(wait)
+    }
+  }
+}
+
+/**
+ * Sends one message that arrived after the held text was handed over. The app holds a message typed
+ * during a compaction and lets it go just as the compaction ends, so this is the usual case, not a
+ * rare one (seen live 2026-12-22: three of three such messages were dropped and logged as sent).
+ */
+async function sendLate($: $T, run: CompactRun, text: string, raw: string): Promise<void> {
+  try {
+    await submitText($, text)
+    endRun($, run) // the held one went in before it
+    await log($, 'late message sent after the held one')
+    await clearBox($, [text, raw])
+  } catch (err) {
+    await log($, `late message not sent (${L.errText(err)})`)
+    // One list for both: whichever of the two could not go in ends up in the box, the other already went.
+    const left: CompactRun = { held: run.unsent ? [...run.held, text] : [text], raw: [raw], arriving: 0, ready: false, joined: null, sending: true, unsent: false, savedAt: run.savedAt, path: run.path }
+    await putBack($, left, 'cache-clock could not send your last message.')
+  }
+}
+
+/** The compaction is settled (or given up): the held messages go in, whatever happened before. */
+async function sendRun($: $T, run: CompactRun, how: string): Promise<void> {
+  void showHold($, 'sending')
+  if (await joinedLate($, run)) {
+    await dropHeld($, run.path)
+    await log($, `${how}; held message sent together with one typed meanwhile (${run.held.length + 1} messages)`)
+    await clearBox($, run.raw)
+    return
+  }
+  // From here a new message takes the late road, never the closed list.
+  run.ready = false
+  run.sending = true
+  const text = run.held.join('\n\n')
+  const sent = run.held.length
+  // When the app joins two waiting messages into one turn it may never confirm the first (seen live
+  // 2026-12-22). The run must end all the same, or every later message would count as "compacting".
+  const release = $.clock.after(L.SEND_CONFIRM_MS, () => {
+    endRun($, run)
+    void dropHeld($, run.path)
+  })
+  try {
+    await saveHeld($, run, 'sending')
+    await submitText($, text)
+    await dropHeld($, run.path)
+    await log($, `${how}; held message sent (${sent} message${sent === 1 ? '' : 's'})`)
+    await clearBox($, [text, ...run.raw])
+  } catch (err) {
+    release.cancel()
+    run.unsent = true
+    await log($, `${how}, but sending failed (${L.errText(err)})`)
+    await putBack($, run, 'cache-clock could not send your message.')
+  } finally {
+    release.cancel()
+  }
+}
+
+// ---------------------------------------------------------------- compact, wait for the network, try again
+
+/** One compaction. Never throws. */
+async function compactOnce($: $T, instructions: string, before: number): Promise<{ ok: boolean; how: string }> {
+  const seen = compactionsSeen
+  try {
+    const r = await $.session.compact({ instructions })
+    if (r.skip !== undefined) return { ok: false, how: `skipped: ${r.skip}` }
+    // The mod's own compaction need not pass its own hook: do the bookkeeping here then.
+    if (compactionsSeen === seen) await onCompacted($, r.tokensAfter)
+    return { ok: true, how: 'session compaction' }
+  } catch (err) {
+    const why = L.errText(err)
+    if (L.isNetworkFailure(why) || L.isCancelled(why)) return { ok: false, how: why }
+    await log($, `session compaction refused (${why}); running /compact`)
+  }
+  const seenBefore = compactionsSeen
+  const outcome = await viaCommand($, instructions, before)
+  waiter = null
+  // A compaction that finished after the wait ran out still counts (seen live 2026-12-18: a big
+  // chat on a busy machine took 5 min 16 s to 5 min 25 s and compacted).
+  const lateButDone = outcome === 'timeout' && compactionsSeen > seenBefore
+  const ok = outcome === 'compacted' || outcome === 'shrunk' || lateButDone
+  return { ok, how: lateButDone ? '/compact: compacted after the 5-minute wait' : `/compact: ${outcome}` }
+}
+
+/** Checks the connection with a one-word request until it answers. False after 12 hours without. */
+async function waitForNetwork($: $T, run: CompactRun): Promise<boolean> {
+  const began = await nowOf($)
+  for (let i = 0; ; i++) {
+    const elapsed = (await nowOf($)) - began
+    if (elapsed >= L.HELD_SEND_MAX_MS) return false
+    await $.clock.sleep(L.netDelay(i, elapsed))
+    if (compactRun !== run) return false
+    try {
+      const r = await Promise.race([
+        $.model.complete({ model: 'haiku', prompt: 'Reply with OK.', maxTokens: 5, timeoutMs: 20_000 }),
+        $.clock.sleep(45_000).then(() => null),
+      ])
+      if (r === null) continue
+      if (r.isAnswered) return true
+      // Any answer that is not about the network means the service was reached.
+      if (r.reason === 'empty-reply') return true
+      if (r.reason === 'api-error' && !L.isNetworkFailure(`api error ${r.status ?? 0}`)) return true
+    } catch {
+      // not back yet
+    }
+  }
 }
 
 async function runCompaction($: $T, instructions: string, before: number): Promise<void> {
   const run = compactRun
   if (!run) return
-  let ok = false
   let how = ''
   try {
-    try {
-      const seen = compactionsSeen
-      const r = await $.session.compact({ instructions })
-      if (r.skip !== undefined) how = `skipped: ${r.skip}`
-      else {
-        ok = true
-        how = 'session compaction'
-        // The mod's own compaction need not pass its own hook: do the bookkeeping here then.
-        if (compactionsSeen === seen) await onCompacted($, r.tokensAfter)
+    const seen = compactionsSeen
+    let ok = false
+    for (let n = 1; !ok; n++) {
+      const r = await compactOnce($, instructions, before)
+      how = r.how
+      if (compactRun !== run) return // another chat took this one's place (/clear); the file keeps the message
+      // A compaction by any road counts: the person may have typed /compact while this one waited.
+      ok = r.ok || compactionsSeen > seen
+      if (ok) break
+      await log($, `compaction failed (${how}), try ${n}`)
+      if (L.isCancelled(how)) {
+        await putBack($, run, 'The compaction was stopped.')
+        return
       }
-    } catch (err) {
-      await log($, `session compaction refused (${L.errText(err)}); running /compact`)
-      const seenBefore = compactionsSeen
-      const outcome = await viaCommand($, instructions, before)
-      // A compaction that finished after the wait ran out still counts (seen live 2026-12-18: a big
-      // chat on a busy machine took 5 min 16 s to 5 min 25 s and compacted).
-      const lateButDone = outcome === 'timeout' && compactionsSeen > seenBefore
-      ok = outcome === 'compacted' || outcome === 'shrunk' || lateButDone
-      how = lateButDone ? '/compact: compacted after the 5-minute wait' : `/compact: ${outcome}`
-    }
-    const text = run.held.join('\n\n')
-    if (!ok) {
-      await log($, `compaction failed (${how}); message not sent, put back in the box`)
-      await $.prompt.fill({ text, mode: 'replace' }).catch(() => undefined)
-      toast($, `cache-clock could not compact this chat (${how}), so your message was NOT sent. It is back in the prompt box: type /compact, then send it again.`, 15_000)
-      return
-    }
-    lastCompactionAt = await nowOf($)
-    try {
-      const r = await $.prompt.submit({ text, asUser: true })
-      if (r.drop !== undefined) throw new Error(r.drop)
-      await log($, `compacted (${how}); held message sent (${run.held.length} message${run.held.length === 1 ? '' : 's'})`)
-      try {
-        const box = (await $.prompt.read()).text.trim()
-        if (box && (box === text.trim() || run.raw.some(t => t.trim() === box))) await $.prompt.fill({ text: '', mode: 'replace' })
-      } catch {
-        // nothing to clear
+      if (!L.isNetworkFailure(how) || n >= L.COMPACT_TRIES) break
+      void showHold($, 'offline')
+      $.ui.status('Connection lost. Your message is kept: the chat is compacted and the message sent once the connection is back.')
+      const back = await waitForNetwork($, run)
+      $.ui.status(undefined)
+      if (compactRun !== run) return
+      void showHold($, 'compacting')
+      if (!back) {
+        await log($, 'no connection for 12 hours; stopped trying')
+        await putBack($, run, 'No connection for 12 hours.')
+        return
       }
-    } catch (err) {
-      await log($, `compacted, but resending failed (${L.errText(err)}); message put back in the box`)
-      await $.prompt.fill({ text, mode: 'replace' }).catch(() => undefined)
-      toast($, 'cache-clock compacted the chat but could not send your message. It is back in the prompt box: press Enter to send it.', 15_000)
+      ok = compactionsSeen > seen
+      await log($, 'the connection is back; compacting again')
+    }
+    if (ok) {
+      lastCompactionAt = await nowOf($)
+      await sendRun($, run, `compacted (${how})`)
+    } else {
+      // Compacting saves money; the message matters more. It goes in as it would have without the mod.
+      toast($, `cache-clock could not compact this chat (${L.collapse(how).slice(0, 120)}), so your message goes to the full chat.`, 15_000)
+      await sendRun($, run, `not compacted (${how})`)
     }
   } catch (err) {
     await log($, `compaction run error: ${L.errText(err)}`)
-    await $.prompt.fill({ text: run.held.join('\n\n'), mode: 'replace' }).catch(() => undefined)
-    toast($, 'cache-clock could not compact this chat, so your message was NOT sent. It is back in the prompt box: type /compact, then send it again.', 15_000)
+    if (!run.sending) await sendRun($, run, 'not compacted (error in the mod)')
   } finally {
-    compactRun = null
+    endRun($, run)
     waiter = null
+  }
+}
+
+/** A message held when the app closed or the mod was restarted: carry on with it. */
+async function recoverHeld($: $T): Promise<void> {
+  try {
+    const path = await heldPath($)
+    if (!path || compactRun || !(await $.fs.exists(path))) return
+    const saved = L.parseHeld(String(await $.fs.read(path)))
+    if (!saved) {
+      await log($, 'a kept message could not be read; removed')
+      await dropHeld($, path)
+      return
+    }
+    const run: CompactRun = { held: saved.held, raw: saved.raw, arriving: 0, ready: false, joined: null, sending: false, unsent: false, savedAt: saved.savedAt, path }
+    const scan = await scanTranscript($).catch(() => null)
+    const age = (await nowOf($)) - saved.savedAt
+    // Old, half sent, or the chat has moved on since: the person decides.
+    if (saved.phase === 'sending' || age > L.HELD_SEND_MAX_MS || (scan && scan.lastAssistantMs > saved.savedAt && scan.lastAssistantMs > scan.lastBoundaryMs)) {
+      await log($, `a kept message from ${L.coldAgo(age)} is offered back (${saved.phase})`)
+      // The prompt box may not be there yet while the chat opens.
+      $.clock.after(3_000, () => void putBack($, run, 'A message you sent before the app closed may not have gone in.'))
+      return
+    }
+    compactRun = run
+    void showHold($, 'compacting')
+    await log($, 'a message held when the app closed: carrying on with it')
+    toast($, 'cache-clock kept a message from before the app closed and is sending it now.', 8_000)
+    const done = view.off || (!!scan && scan.lastBoundaryMs > saved.savedAt)
+    $.clock.after(3_000, () => {
+      if (compactRun !== run) return
+      if (done) void sendRun($, run, 'compacted before the app closed').finally(() => endRun($, run))
+      else void runCompaction($, L.compactInstructions(run.raw.join('\n\n')), clock.tokens)
+    })
+  } catch (err) {
+    await log($, `kept message could not be recovered: ${L.errText(err)}`)
   }
 }
 
@@ -585,18 +969,47 @@ type Pass = (x?: PromptSubmitInput) => Promise<PromptSubmitResult>
 async function holdAndCompact($: $T, e: PromptSubmitInput, pass: Pass, before: number): Promise<PromptSubmitResult> {
   const saved = await holdAttachments($, e)
   if (saved === null) return pass()
-  compactRun = { held: [e.text + L.heldNote(saved)], raw: [e.text] }
+  const run: CompactRun = { held: [e.text + L.heldNote(saved)], raw: [e.text], arriving: 0, ready: false, joined: null, sending: false, unsent: false, savedAt: await nowOf($), path: await heldPath($) }
+  compactRun = run
+  void showHold($, 'compacting')
+  await saveHeld($, run, 'waiting')
   const instructions = L.compactInstructions(e.text)
-  $.clock.after(300, () => void runCompaction($, instructions, before))
-  return { drop: 'cache-clock: compacting this big chat first; your message follows as soon as that is done.' }
+  // The real size, not the one a live test pretends: a smaller chat afterwards is how a compaction is recognised.
+  const size = (await liveTokens($)) ?? before
+  $.clock.after(300, () => void runCompaction($, instructions, size))
+  // The app puts a stopped message back in the box. It is kept and shown above the box, so there it only invites
+  // sending it twice.
+  for (const wait of [700, 3_000]) $.clock.after(wait, () => void (compactRun === run ? clearBox($, [e.text]) : undefined))
+  return { drop: 'cache-clock: compacting this big chat first; your message follows as soon as that is done, usually in 1 to 3 minutes. No need to send it again.' }
 }
 
 async function compactFirst($: $T, e: PromptSubmitInput, pass: Pass): Promise<PromptSubmitResult> {
-  if (compactRun) {
+  const run = compactRun
+  if (run) {
+    if (run.ready && !run.joined && !run.raw.some(t => t.trim() === e.text.trim())) return join($, run, e, pass)
+    // The held text is going in with another message: this one follows it as usual.
+    if (run.joined) return pass()
+    // The same words again (sent twice because nothing seemed to happen): once is enough.
+    if (!run.sending && !e.attachments?.length && run.raw.some(t => t.trim() === e.text.trim())) {
+      await log($, 'the same message was sent again while it waits; kept once')
+      $.clock.after(700, () => void clearBox($, [e.text]))
+      return { drop: 'cache-clock: this message is already kept and goes in as soon as the chat is compacted.' }
+    }
     const saved = await holdAttachments($, e)
     if (saved === null) return pass()
-    compactRun.held.push(e.text + L.heldNote(saved))
-    compactRun.raw.push(e.text)
+    // Saving takes time, so look again: the run may have ended, or handed its messages over, meanwhile.
+    if (compactRun !== run || run.joined) return pass()
+    if (run.ready) return join($, run, e, pass)
+    const text = e.text + L.heldNote(saved)
+    if (run.sending) {
+      const raw = e.text
+      $.clock.after(0, () => void sendLate($, run, text, raw))
+      return { drop: 'cache-clock: the chat has just compacted; this message goes in right after the first.' }
+    }
+    run.held.push(text)
+    run.raw.push(e.text)
+    void showHold($, 'compacting')
+    await saveHeld($, run, 'waiting')
     await log($, 'message queued behind the running compaction')
     return { drop: 'cache-clock: the chat is compacting; this message is queued and will be sent together with the first.' }
   }
@@ -637,7 +1050,13 @@ async function compactFirst($: $T, e: PromptSubmitInput, pass: Pass): Promise<Pr
   if (plan === 'offer') {
     let label: string | undefined
     try {
-      label = await $.model.classify(e.text.slice(0, L.CLASSIFY_MAX_CHARS), [L.LABEL_NEW, L.LABEL_CONTINUES])
+      // On a lost connection this may never settle; the message must not wait for it.
+      label = await Promise.race([
+        $.model.classify(e.text.slice(0, L.CLASSIFY_MAX_CHARS), [L.LABEL_NEW, L.LABEL_CONTINUES]),
+        $.clock.sleep(L.CLASSIFY_WAIT_MS).then((): never => {
+          throw new Error('no answer')
+        }),
+      ])
     } catch (err) {
       await log($, `compact offer skipped (${where}): classifier failed: ${L.errText(err)}`)
       return pass()
@@ -656,6 +1075,7 @@ async function compactFirst($: $T, e: PromptSubmitInput, pass: Pass): Promise<Pr
     if (choice === L.OPT_NEW_CHAT) {
       const text = e.text
       $.clock.after(500, () => void $.prompt.fill({ text, mode: 'replace' }).catch(() => undefined))
+      $.clock.after(2_500, () => void onceInBox($, text))
       return { drop: 'Not sent. Your message is back in the prompt box so you can copy it into a new chat.' }
     }
     if (choice !== L.OPT_COMPACT) return pass()
@@ -748,18 +1168,22 @@ export const register: Register = on => {
       lastTickAt = 0
       tickBusy = false
       inFlight = false
-      personSincePing = false
-      pingTurns.clear()
-      compactionRunning = false
-      compactRun = null
-      waiter = null
+      openTools = 0
       await resolveHome($)
-      sid = await $.session.id().catch(() => '')
+      const newSid = await $.session.id().catch(() => '')
+      // The same chat starting again (a resume) leaves a running compaction and its message alone.
+      if (newSid !== sid || !compactRun) {
+        compactionRunning = false
+        compactRun = null
+        waiter = null
+        $.ui.status(undefined)
+      }
+      sid = newSid
       // A reload keeps $.state: take the working copy back from it.
       clock = { ...L.emptyClock(), ...(await read($, clockAtom)) }
       const w = await read($, warmAtom)
       warm = w ? { ...w, sending: false } : null
-      view = { ...view, ...(await read($, viewAtom)), working: false }
+      view = { ...view, ...(await read($, viewAtom)), working: false, hold: compactRun ? view.hold : null }
       // The demo length is never carried across chats; an older version kept a flag in the store.
       if (view.demo || clock.ttlSource === 'demo') {
         view = { ...view, demo: false }
@@ -792,6 +1216,7 @@ export const register: Register = on => {
       tickTimer = $.clock.every(TICK_MS, () => void tick($))
       if (!view.off) await detectTtl($)
       await publish($)
+      await recoverHeld($)
     } catch (err) {
       await log($, `setup failed: ${L.errText(err)}`)
     }
@@ -812,21 +1237,38 @@ export const register: Register = on => {
 
   on('turn.start', async ($, e, next) => {
     if (view.off || e.agentId !== undefined) return next(e)
-    if (isPingTurn()) {
-      pingTurns.add(e.turnId)
-      return next(e)
-    }
+    // A ping raises no turn of its own (measured 2026-12-23), so every turn here is a real one.
     view = { ...view, working: true }
+    openTools = 0
     await publish($, { view: true })
     return next(e)
   })
 
+  on('tool.call', async ($, e, next) => {
+    // A ping's own tool tries and helper agents carry an agentId.
+    if (view.off || e.agentId !== undefined || !view.working) return next(e)
+    openTools++
+    try {
+      // The request that asked for this tool has just read the cache: its hour counts from here.
+      const now = await nowOf($)
+      clock = { ...clock, lastReplyEnd: now }
+      if (warm?.mode === 'pilot') warm = { ...warm, pilotSince: now }
+      return await next(e)
+    } finally {
+      openTools = Math.max(0, openTools - 1)
+    }
+  }).catch(($, e, next) => next(e))
+
   on('turn.complete', async ($, e, next) => {
     const r = await next(e)
     if (view.off || e.agentId !== undefined) return r
-    if (pingTurns.delete(e.turnId) || isPingTurn()) return r
     try {
-      if (waiter) settle('a turn ended without a compaction')
+      // After the failure's own words, which say whether to wait for the network.
+      const waiting = waiter
+      if (waiting)
+        $.clock.after(L.TURN_SAYS_MS, () => {
+          if (waiter === waiting) settle('a turn ended without a compaction')
+        })
       await afterReply($)
     } catch (err) {
       await log($, `reply bookkeeping failed: ${L.errText(err)}`)
@@ -840,6 +1282,13 @@ export const register: Register = on => {
     let r
     try {
       r = await next(e)
+    } catch (err) {
+      // A cut connection ends the compaction here, at once (measured 2026-12-22): do not wait it out.
+      // The command that asked for it answers about a second later and says more, so that goes first.
+      const why = L.errText(err)
+      if (isMain) compactionsFailed++
+      if (isMain) $.clock.after(L.COMMAND_SAYS_MS, () => settle(why))
+      throw err
     } finally {
       if (isMain) compactionRunning = false
     }
@@ -860,6 +1309,7 @@ export const register: Register = on => {
 
   on('prompt.submit', async ($, e, next) => {
     let passed = false
+    let waitedFor: CompactRun | null = null
     const pass: Pass = (x = e) => {
       passed = true
       return next(x)
@@ -868,6 +1318,10 @@ export const register: Register = on => {
       if (view.off) return pass()
       const isPerson = (e.origin.kind === 'composer' || e.origin.kind === 'bridge') && !e.isMeta
       if (!isPerson) return pass()
+      if (compactRun && !e.command) {
+        waitedFor = compactRun
+        waitedFor.arriving++
+      }
       const name = e.command?.name
       if (name === 'cacheclock' || name === 'keepwarm') return pass()
       await personMessage($)
@@ -877,6 +1331,8 @@ export const register: Register = on => {
       await log($, `prompt hook error: ${L.errText(err)}`)
       if (passed) throw err
       return pass()
+    } finally {
+      if (waitedFor) waitedFor.arriving--
     }
   }).catch(($, e, next) => next(e))
 
@@ -891,6 +1347,17 @@ export const register: Register = on => {
     const v = await read($, viewAtom)
     const c = await read($, clockAtom)
     const w = await read($, warmAtom)
+    if (v.hold && !v.off && e.props.view.agentId === undefined) {
+      const { Box, Text } = $.ui.resolve(e)
+      const lines = L.holdLines(v.hold)
+      return (
+        <Box flexDirection="column">
+          <Text color="suggestion">{lines.head}</Text>
+          <Text>{lines.message}</Text>
+          <Text dimColor>{lines.tip}</Text>
+        </Box>
+      )
+    }
     if (v.off || v.hidden || v.working || c.lastReplyEnd === 0 || e.props.isWorking || e.props.hasSurvey || e.props.view.agentId !== undefined) return next(e)
     const { Box, Text, Button } = $.ui.resolve(e)
     const now = Math.max(c.now, c.lastReplyEnd)

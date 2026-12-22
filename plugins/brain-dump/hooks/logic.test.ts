@@ -13,8 +13,7 @@ import {
   parseGaps,
   shouldOffer,
   stripKeyword,
-  switchedOff,
-} from './logic'
+  switchedOff, readWhole, type MediaPart } from './logic'
 
 const words = (n: number) => Array.from({ length: n }, (_, i) => `w${i}`).join(' ')
 const first = { isFirst: true, isMidTurn: false }
@@ -199,4 +198,18 @@ test('switches.json: only "brain-dump": false switches it off; bad JSON throws',
   expect(switchedOff('{"brain-dump": true, "other": false}')).toBe(false)
   expect(switchedOff('{}')).toBe(false)
   expect(() => switchedOff('nope')).toThrow()
+})
+
+test('an attachment is read whole; a slice with no data adds nothing, an empty file is refused', async () => {
+  const parts = (list: MediaPart[]) => () => Promise.resolve(list.shift()!)
+  expect(await readWhole(parts([{ base64: 'QUJD', next: 3 }, { next: 6 }, { base64: 'REVG', mediaType: 'image/png' }]), 'image/x', 1)).toEqual({ base64: 'QUJDREVG', mediaType: 'image/png' })
+  for (const [list, why] of [
+    [[{}], /attachment 2 is empty/],
+    [[{ base64: 'QUJD', next: 3 }, { unreadable: 'gone' }], /unreadable: gone/],
+    [[{ deny: 'no' }], /refused: no/],
+  ] as [MediaPart[], RegExp][]) {
+    let said = ''
+    await readWhole(parts(list), 'image/png', 2).catch(err => (said = String(err)))
+    expect(said).toMatch(why)
+  }
 })

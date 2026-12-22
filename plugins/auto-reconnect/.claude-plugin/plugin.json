@@ -1,6 +1,6 @@
 {
   "name": "auto-reconnect",
-  "version": "1.0.1",
+  "version": "1.1.0",
   "description": "When a turn dies on a network or certificate error (for example while a VPN reconnects), keeps checking the API and resumes the session once the connection is back.",
   "author": { "name": "Gilad Feldman" },
   "license": "AGPL-3.0-only"

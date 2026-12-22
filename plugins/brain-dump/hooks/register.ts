@@ -3,8 +3,10 @@ import type { EngineInterface, PromptSubmitInput, PromptSubmitResult, Register }
 import {
   type Answer,
   assemble,
+  boxAfterDrop,
   BRIEF_SYSTEM,
   briefPrompt,
+  changeShared,
   classify,
   cleanBrief,
   extensionFor,
@@ -16,9 +18,10 @@ import {
   parseGaps,
   stamp,
   switchedOff,
+  readWhole,
 } from './logic'
 
-// brain-dump 1.0.0: offers to turn a long, loose prompt into a short four-part brief,
+// brain-dump: offers to turn a long, loose prompt into a short four-part brief,
 // asks up to three questions about real gaps first, and puts the brief back in the
 // prompt box for the person to check and send. Their own words are kept under it.
 
@@ -28,8 +31,10 @@ const GAP_MAX_TOKENS = 700
 const BRIEF_TIMEOUT_MS = 60_000
 const BRIEF_MAX_TOKENS = 2_000
 const SWITCH_TTL_MS = 3_000
-/** 4 MiB a slice: 64 slices is a 256 MiB ceiling per attachment. */
-const MAX_SLICES = 64
+/** A model call that has not settled this long after its own time limit counts as failed. */
+const WATCHDOG_MS = 15_000
+/** When the box is looked at after the brief went in: the app puts a stopped message back within a second. */
+const BOX_CHECKS_MS = [500, 1_500, 4_000]
 const LOG_KEEP_LINES = 1_000
 const STORE_KEY = 'enabled'
 
@@ -71,15 +76,27 @@ function log($: EngineInterface, line: string): Promise<void> {
   return logChain
 }
 
+async function readShared($: EngineInterface, path: string): Promise<{ version: number; text: string }> {
+  if (!(await $.fs.exists(path))) return { version: 0, text: '' }
+  const { version } = await $.fs.stat(path) // before the text: a change in between is then noticed
+  if (version === undefined) throw new Error('no file version')
+  return { version, text: String(await $.fs.read(path)) }
+}
+
 async function writeLog($: EngineInterface, line: string): Promise<void> {
   try {
     const h = await resolveHome($)
     if (!h) return
     const path = `${h}/.claude/mods-logs/brain-dump.log`
-    const old = (await $.fs.exists(path)) ? String(await $.fs.read(path)) : ''
-    const lines = old ? old.trimEnd().split('\n').slice(-(LOG_KEEP_LINES - 1)) : []
-    lines.push(`${new Date(await $.clock.now()).toISOString()} ${line.replace(/\r?\n/g, ' ')}`)
-    await $.fs.write(path, `${lines.join('\n')}\n`)
+    const entry = `${new Date(await $.clock.now()).toISOString()} ${line.replace(/\r?\n/g, ' ')}`
+    await changeShared(
+      {
+        read: () => readShared($, path),
+        write: async (text, ifVersion) => (await $.fs.write(path, text, { ifVersion })).isSet,
+        sleep: ms => $.clock.sleep(ms),
+      },
+      old => `${[...(old ? old.trimEnd().split('\n').slice(-(LOG_KEEP_LINES - 1)) : []), entry].join('\n')}\n`,
+    )
   } catch {
     // Logging must never break a prompt.
   }
@@ -139,20 +156,8 @@ async function saveAttachments(
   for (let i = 0; i < list.length; i++) {
     const item = list[i]!
     if (!item.id) throw new Error(`attachment ${i + 1} has no handle to read`)
-    let base64 = ''
-    let mediaType = item.mediaType
-    let offset: number | undefined
-    let slices = 0
-    for (;;) {
-      if (++slices > MAX_SLICES) throw new Error(`attachment ${i + 1} is larger than ${MAX_SLICES} slices`)
-      const part = await $.prompt.media(offset === undefined ? { id: item.id } : { id: item.id, offset })
-      if (part.deny !== undefined) throw new Error(`attachment ${i + 1} refused: ${part.deny}`)
-      if (part.unreadable !== undefined) throw new Error(`attachment ${i + 1} unreadable: ${part.unreadable}`)
-      base64 += part.base64
-      mediaType = part.mediaType || mediaType
-      if (part.next === undefined) break
-      offset = part.next
-    }
+    const id = item.id
+    const { base64, mediaType } = await readWhole(offset => $.prompt.media(offset === undefined ? { id } : { id, offset }), item.mediaType, i + 1)
     const path = `${dir}/${at}-${i + 1}.${extensionFor(mediaType)}`
     await $.fs.write(path, { base64 })
     saved.push(path)
@@ -160,16 +165,26 @@ async function saveAttachments(
   return saved
 }
 
+/** The call's own answer, or a failure when it never settles: a lost connection must not hold the message. */
+async function within<T>($: EngineInterface, limitMs: number, call: Promise<T>): Promise<T> {
+  return Promise.race([
+    call,
+    $.clock.sleep(limitMs).then((): never => {
+      throw new Error('no answer from the model')
+    }),
+  ])
+}
+
 async function gapCheck($: EngineInterface, dump: string): Promise<GapQuestion[]> {
   try {
-    const r = await $.model.complete({
+    const r = await within($, GAP_TIMEOUT_MS + WATCHDOG_MS, $.model.complete({
       model: MODEL,
       effort: 'low',
       system: GAP_SYSTEM,
       prompt: gapPrompt(dump),
       maxTokens: GAP_MAX_TOKENS,
       timeoutMs: GAP_TIMEOUT_MS,
-    })
+    }))
     if (!r.isAnswered) {
       await log($, `gap check failed: ${r.reason}`)
       return []
@@ -208,19 +223,31 @@ async function askGaps($: EngineInterface, questions: readonly GapQuestion[]): P
 }
 
 async function writeBrief($: EngineInterface, dump: string, answers: readonly Answer[]): Promise<string> {
-  const r = await $.model.complete({
+  const r = await within($, BRIEF_TIMEOUT_MS + WATCHDOG_MS, $.model.complete({
     model: MODEL,
     effort: 'low',
     system: BRIEF_SYSTEM,
     prompt: briefPrompt(dump, answers),
     maxTokens: BRIEF_MAX_TOKENS,
     timeoutMs: BRIEF_TIMEOUT_MS,
-  })
+  }))
   if (!r.isAnswered) throw new Error(r.reason === 'aborted' ? 'the brief took too long' : `the brief call failed (${r.reason})`)
   const brief = cleanBrief(r.text)
   const missing = missingHeadings(brief)
   if (missing.length) throw new Error(`the brief is missing ${missing.join(', ')}`)
   return brief
+}
+
+/** Puts the brief back when the app has laid the stopped message over it. */
+async function keepBrief($: EngineInterface, brief: string, typed: string): Promise<void> {
+  try {
+    const fixed = boxAfterDrop((await $.prompt.read()).text, brief, typed)
+    if (fixed === null) return
+    await $.prompt.fill({ text: fixed, mode: 'replace' })
+    await log($, 'the app put the original message back over the brief; the brief was restored')
+  } catch {
+    // the brief stays as it is
+  }
 }
 
 type Send = () => Promise<PromptSubmitResult>
@@ -267,6 +294,8 @@ async function shape(
       await log($, `prompt box refused: ${filled.refusal ?? 'no reason given'}`)
       throw new Error('the prompt box did not take the brief')
     }
+
+    for (const wait of BOX_CHECKS_MS) $.clock.after(wait, () => void keepBrief($, text, e.text))
 
     $.ui.status(undefined)
     const answered = answers.filter(a => a.answer !== null).length

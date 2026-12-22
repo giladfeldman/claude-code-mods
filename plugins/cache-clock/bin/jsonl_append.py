@@ -41,7 +41,7 @@ def main(argv):
         if folder:
             os.makedirs(folder, exist_ok=True)
         payload = ("\n".join(out) + "\n").encode("utf-8")
-        fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
+        fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_BINARY", 0), 0o644)  # Windows: keep \n as \n
         try:
             os.write(fd, payload)
         finally:

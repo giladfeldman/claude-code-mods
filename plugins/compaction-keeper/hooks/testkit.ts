@@ -18,6 +18,7 @@ export const SUMMARY = [{ role: 'user', text: SUMMARY_TEXT, toolUses: [] }]
 
 export type World = {
   files: Map<string, string>
+  versions: Map<string, number>
   /** Paths whose read throws (an unreadable file). */
   unreadable: Set<string>
   /** Every fs call throws. */
@@ -34,6 +35,8 @@ export type World = {
   compactions: { trigger: string; instructions: string | undefined }[]
   /** A classic PreCompact hook holds the next compactions back. */
   holdBack: boolean
+  /** The connection cuts the compaction off. */
+  cut: boolean
   toolCalls: number
   turn: number
   usageBroken: boolean
@@ -54,6 +57,7 @@ export async function setup($: $T, on: On, o: Options): Promise<{ w: World; rows
   mock.clock(on, { now: 1_765_620_000_000 })
   const w: World = {
     files: new Map(Object.entries(o.files ?? {})),
+    versions: new Map(),
     unreadable: new Set(),
     fsBroken: false,
     tokens: o.tokens,
@@ -62,6 +66,7 @@ export async function setup($: $T, on: On, o: Options): Promise<{ w: World; rows
     model: MODEL,
     compactions: [],
     holdBack: false,
+    cut: false,
     toolCalls: 0,
     turn: 0,
     usageBroken: false,
@@ -81,10 +86,15 @@ export async function setup($: $T, on: On, o: Options): Promise<{ w: World; rows
     if (w.unreadable.has(key(e.path))) throw new Error('EACCES')
     return w.files.has(key(e.path)) ? { value: w.files.get(key(e.path))! } : { deny: 'ENOENT' }
   })
+  on('fs.stat', (_, e) => ({ value: { kind: 'file', size: 0, mtimeMs: 0, isLink: false, version: w.versions.get(key(e.path)) ?? 1 } }) as never)
   on('fs.write', (_, e) => {
     broken()
-    w.files.set(key(e.path), e.text ?? '')
-    return { value: undefined }
+    const p = key(e.path)
+    const at = w.files.has(p) ? (w.versions.get(p) ?? 1) : 0
+    if (e.ifVersion !== undefined && e.ifVersion !== at) return { value: { isSet: false, version: at } } as never
+    w.files.set(p, e.text ?? '')
+    w.versions.set(p, at + 1)
+    return { value: e.ifVersion === undefined ? undefined : { isSet: true, version: at + 1 } } as never
   })
   on('session.id', () => ({ value: SID }))
   on('session.cwd', () => ({ value: CWD }))
@@ -107,6 +117,7 @@ export async function setup($: $T, on: On, o: Options): Promise<{ w: World; rows
   })
   on('session.compact', (_, e) => {
     w.compactions.push({ trigger: e.trigger, instructions: e.instructions })
+    if (w.cut) throw new Error('Error during compaction: API Error: Connection dropped (ECONNRESET).')
     if (w.holdBack) return { skip: 'Compaction held back: no checkpoint' }
     const before = w.tokens
     w.tokens = 20_000

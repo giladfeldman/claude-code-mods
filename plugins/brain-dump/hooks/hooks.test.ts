@@ -1,5 +1,5 @@
 import type { On } from 'claude-code'
-import { expect, mock, test, type TestBody } from 'claude-code/testing'
+import { expect, mock, test, type MockClock, type TestBody } from 'claude-code/testing'
 
 import { ATTACHED_HEADING, ORIGINAL_HEADING } from './logic'
 
@@ -29,8 +29,11 @@ type World = {
   asks: Ask[]
   modelCalls: { system?: string; prompt: string }[]
   files: Map<string, string>
+  versions: Map<string, number>
+  box: string
   /** The mod's own store (the engine keeps it across sessions). */
   store: Map<string, unknown>
+  clock: MockClock
 }
 
 type Options = {
@@ -39,20 +42,23 @@ type Options = {
   /** Answers to the dialogs in order: a label, free text, or null for dismissed. */
   answers?: (string | null)[]
   /** Model replies in order: text, or null for a failed call. */
+  /** 'hang': the call never settles (a lost connection). */
   replies?: (string | null)[]
+  hang?: boolean
   fill?: 'ok' | 'refuse' | 'throw'
   store?: Record<string, unknown>
   files?: Record<string, string>
 }
 
 async function setup($: Parameters<TestBody>[0], on: On, o: Options): Promise<World> {
-  const w: World = { submitted: [], attachments: [], filled: [], toasts: [], statuses: [], asks: [], modelCalls: [], files: new Map(Object.entries(o.files ?? {})), store: new Map(Object.entries(o.store ?? {})) }
-  mock.clock(on, { now: 1_765_620_000_000 })
+  const w: World = { clock: undefined as never, submitted: [], attachments: [], filled: [], toasts: [], statuses: [], asks: [], modelCalls: [], versions: new Map(), box: '', files: new Map(Object.entries(o.files ?? {})), store: new Map(Object.entries(o.store ?? {})) }
+  const clock = mock.clock(on, { now: 1_765_620_000_000 })
   on('store.get', (_, e) => ({ value: w.store.get(e.key) }))
   on('store.set', (_, e) => {
     w.store.set(e.key, e.value)
     return { value: undefined }
   })
+  w.clock = clock
   mock.env(on, { USERPROFILE: HOME })
   on('ui.toast', (_, e) => {
     w.toasts.push(e.text)
@@ -66,9 +72,14 @@ async function setup($: Parameters<TestBody>[0], on: On, o: Options): Promise<Wo
   const key = (p: string) => p.split('\\').join('/')
   on('fs.exists', (_, e) => ({ value: w.files.has(key(e.path)) }))
   on('fs.read', (_, e) => (w.files.has(key(e.path)) ? { value: w.files.get(key(e.path))! } : { deny: 'ENOENT' }))
+  on('fs.stat', (_, e) => ({ value: { kind: 'file', size: 0, mtimeMs: 0, isLink: false, version: w.versions.get(key(e.path)) ?? 1 } }) as never)
   on('fs.write', (_, e) => {
-    w.files.set(key(e.path), e.base64 !== undefined ? `base64:${e.base64}` : e.text)
-    return { value: undefined }
+    const p = key(e.path)
+    const at = w.files.has(p) ? (w.versions.get(p) ?? 1) : 0
+    if (e.ifVersion !== undefined && e.ifVersion !== at) return { value: { isSet: false, version: at } } as never
+    w.files.set(p, e.base64 !== undefined ? `base64:${e.base64}` : e.text)
+    w.versions.set(p, at + 1)
+    return { value: e.ifVersion === undefined ? undefined : { isSet: true, version: at + 1 } } as never
   })
   on('session.messages', () =>
     o.isFirst === 'unknown'
@@ -76,7 +87,8 @@ async function setup($: Parameters<TestBody>[0], on: On, o: Options): Promise<Wo
       : { value: o.isFirst === false ? [{ role: 'user', text: 'earlier', toolUses: [] }] : [] },
   )
   const replies = [...(o.replies ?? [])]
-  on('model.complete', (_, e) => {
+  on('model.complete', async (_, e) => {
+    if (o.hang) await clock.sleep(24 * 3_600_000)
     w.modelCalls.push({ system: e.system, prompt: e.prompt })
     const r = replies.shift()
     const usage = { input_tokens: 1, output_tokens: 1, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 }
@@ -96,8 +108,10 @@ async function setup($: Parameters<TestBody>[0], on: On, o: Options): Promise<Wo
     if (o.fill === 'throw') throw new Error('box gone')
     if (o.fill === 'refuse') return { isFilled: false, refusal: 'dialog' }
     w.filled.push(e.text)
+    w.box = e.text
     return { isFilled: true }
   })
+  on('prompt.read', () => ({ value: { text: w.box, cursor: 0 } }) as never)
   on('prompt.submit', (_, e) => {
     w.submitted.push(e.text)
     w.attachments.push(e.attachments?.length ?? 0)
@@ -113,6 +127,34 @@ const typed = (text: string, extra: Record<string, unknown> = {}) =>
   ({ text, origin: { kind: 'composer' }, wait: false, ...extra }) as never
 
 for (const surface of SURFACES) {
+  for (const [how, box] of [
+    ['over the brief', (_: string, typedText: string) => typedText],
+    ['after the brief', (brief: string, typedText: string) => brief + typedText],
+    ['twice', (_: string, typedText: string) => typedText + typedText],
+  ] as const) {
+    test(`[${surface}] the app puts the stopped message back ${how}: the brief is restored`, MEDIUM, async ($, on) => {
+      const w = await setup($, on, { surface, answers: ['Shape it'], replies: ['{"questions": []}', GOOD_BRIEF] })
+      await $.prompt.submit(typed(LONG))
+      const brief = w.box
+      expect(brief).toContain(LONG)
+      w.box = box(brief, LONG)
+      await w.clock.advance(5_000)
+      expect(w.box).toBe(brief)
+    })
+  }
+
+  test(`[${surface}] a brief the person is editing, or has sent, is left alone`, MEDIUM, async ($, on) => {
+    const w = await setup($, on, { surface, answers: ['Shape it'], replies: ['{"questions": []}', GOOD_BRIEF] })
+    await $.prompt.submit(typed(LONG))
+    const edited = `${w.box} and one more thing`
+    w.box = edited
+    await w.clock.advance(1_000)
+    expect(w.box).toBe(edited)
+    w.box = ''
+    await w.clock.advance(5_000)
+    expect(w.box).toBe('')
+  })
+
   test(`[${surface}] a 60+ word first message, shaped: two model calls, box filled, original dropped`, MEDIUM, async ($, on) => {
     const w = await setup($, on, { surface, answers: ['Shape it'], replies: ['{"questions": []}', GOOD_BRIEF] })
     const r = await $.prompt.submit(typed(LONG))
@@ -251,6 +293,15 @@ for (const surface of SURFACES) {
     const w = await setup($, on, { surface, answers: ['Shape it'], replies: ['{"questions": []}', null] })
     await $.prompt.submit(typed(LONG))
     expect(w.submitted).toEqual([LONG])
+  })
+
+  test(`[${surface}] model calls that never answer: sent as is within 3 minutes`, MEDIUM, async ($, on) => {
+    const w = await setup($, on, { surface, hang: true })
+    const sent = $.prompt.submit({ text: `braindump ${LONG}`, origin: { kind: 'composer' }, wait: false } as never)
+    await w.clock.advance(3 * 60_000)
+    await sent
+    expect(w.submitted).toEqual([LONG])
+    expect(w.toasts.some(t => /Sent as is/.test(t))).toBe(true)
   })
 
   test(`[${surface}] the prompt box refuses: sent as is`, MEDIUM, async ($, on) => {

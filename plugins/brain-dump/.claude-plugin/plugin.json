@@ -1,6 +1,6 @@
 {
   "name": "brain-dump",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "description": "Offers to turn a long, loose prompt into a short four-part brief (asking up to three questions about real gaps first) and puts it back in the prompt box for you to check and send.",
   "author": { "name": "Gilad Feldman" },
   "license": "AGPL-3.0-only"

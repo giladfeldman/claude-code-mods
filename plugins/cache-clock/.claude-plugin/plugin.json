@@ -1,6 +1,6 @@
 {
   "name": "cache-clock",
-  "version": "1.0.2",
+  "version": "1.1.0",
   "description": "Shows a live countdown until this chat's prompt cache goes cold, keeps it warm on request (or silently for 8 hours on 1-hour caches), and compacts a big cold chat before your next message goes in.",
   "author": { "name": "Gilad Feldman" },
   "license": "AGPL-3.0-only",

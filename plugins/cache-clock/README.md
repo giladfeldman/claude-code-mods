@@ -50,13 +50,16 @@ messages do not stop it. It stops when:
 
 **Both modes** also stop when:
 - the computer slept (the 1-second tick stalled for over 2 minutes);
-- 3 pings in a row failed (it retries 20 s after each failure);
+- 3 pings in a row failed (it retries 20 s after each failure; no answer within 2 minutes counts as one, and an answer
+  that still comes is counted after all). When the failures come from the network or an
+  overloaded service, it goes on once a minute instead, for as long as the cache is still warm;
 - the chat reaches 300k tokens, or is compacted;
 - the cache is already cold when a ping is due;
 - the mod is switched off, or the clock is hidden.
 
 Every stop you did not cause yourself shows a toast with the reason. Only one ping is ever in flight, and none is
-sent while Claude is working.
+sent while Claude is working. While a question waits for your answer (or a permission, or a long command runs), Claude
+is not working and the cache ages, so pings go on then.
 
 **Silent 8-hour pilot.** After each real reply in a chat with a 1-hour cache under 300k tokens, auto keep warm
 starts silently, with no toast and nothing in the band. Each new reply restarts its 8 hours. It stops 8 hours
@@ -83,9 +86,22 @@ It never compacts:
 - a chat that is already compacted with no reply since;
 - based on a stale size: it uses the live context size.
 
-If the compaction cannot be confirmed, your message is **not** sent. It goes back into the prompt box with a
-notice to type `/compact` and send it again. Messages you send while it compacts are queued and sent together
-with the first.
+**Your message is never lost.** While it compacts, a line above the prompt shows the message it keeps and how long it
+has been waiting. Messages you send meanwhile are added to it: they go in together, as one, in the order you sent them
+(the app holds them until the compaction ends, so cache-clock waits 4 seconds for them). A message sent twice goes in
+once. A copy stays in `~/.claude/cache-clock-held/<session id>.json` until they are sent. What happens when something
+goes wrong:
+
+| What went wrong | What the mod does |
+| --- | --- |
+| The connection drops during the compaction | Says so in the status line, checks every 5 to 30 seconds (every 5 minutes after half an hour), and compacts again when the connection is back. |
+| It is cut off 3 times, or cannot compact for another reason | Sends your message to the full chat, with a notice. |
+| You stop the compaction yourself | Puts your message back in the prompt box, above anything you have typed since. |
+| No connection for 12 hours | Puts your message back in the prompt box. |
+| Claude Code refuses the message | Tries twice more, then puts it back in the box. |
+| The prompt box cannot be filled (a chat that is not on screen) | Keeps the message on disk and tries again when the chat is next opened. |
+| Claude Code is closed, or the mod reloads, while it compacts | When the chat is next opened, carries on: compacts if that was not done, and sends. |
+| It was closed just as the message was being sent, the message is over 12 hours old, or the chat has gone on since | Puts the message in the prompt box and leaves it to you, so nothing is sent twice. |
 
 **Attachments:** before holding a message, every image or file attached to it is saved whole to
 `~/.claude/cache-clock-held/`, and the message gets a note listing the saved paths. Files older than 7 days are

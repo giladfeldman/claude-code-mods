@@ -2,6 +2,65 @@
 
 All notable changes, per mod. Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## 2026-12-23 - the mods ride out network drops
+
+### cache-clock 1.1.0
+- Fixed: when the connection dropped during a compaction, your message waited 5 minutes in silence and then went back
+  in the prompt box. The mod now notices the drop at once, waits for the connection, compacts again and sends your
+  message by itself. After 3 cut-off tries it sends the message to the full chat.
+- Changed: when a chat cannot be compacted, your message is now sent to the full chat, with a notice. Before, it was put
+  back in the prompt box, and in a chat that was not on screen that could lose it.
+- Added: a held message is kept on disk. If Claude Code closes or the mod reloads during a compaction, the
+  message is sent when the chat is next opened.
+- Fixed: "your message is back in the prompt box" was shown even when the box had not taken it. The message is now kept
+  and tried again. A draft you have typed meanwhile is no longer overwritten.
+- Fixed: a second message you typed while a big chat was compacting was refused with "Prompt blocked by a hook" and could
+  be lost. The app holds such a message and releases it just as the compaction ends; cache-clock then dropped it and
+  still logged it as sent. The two now go in together, as one message, in the order you sent them.
+- Added: while a message waits, a line above the prompt shows it, with the time and what it is waiting for.
+- Fixed: the app can put a stopped message back in the prompt box, even twice, where it was easily sent again. The kept
+  message is taken out of the box (a draft of yours stays), and the same message sent twice goes in once.
+- Fixed: keep warm went silent while a question was waiting for your answer, so the cache went cold. This was behind
+  every silence that could be traced (18 of 18). It now goes on while a tool is open.
+- Fixed: a ping that answered after its 2-minute limit was counted as failed and sent again at once.
+- Fixed: a turn that you had not started (a background task that ends) was taken for a keep-warm ping when one was out.
+- Fixed: when the app never confirmed the held message (it can join two waiting messages into one turn), cache-clock
+  went on treating the chat as compacting and dropped later messages. It now stops after 30 s.
+- Fixed: the "does this start a new task?" check could hold your message for as long as the connection was down. It now
+  waits 20 s at most.
+- Changed: keep warm no longer stops after 3 failed pings when the network is the cause; it goes on while the cache is
+  still warm.
+- Fixed: after `/cacheclock demo`, a warm big chat counted as cold after 60 seconds and was compacted.
+- Changed: the "compacting this big chat first" notice says how long it usually takes and that you do not need to send
+  the message again.
+
+### All mods
+- Fixed: a mod loaded from a folder inside another `.claude` folder wrote its logs there instead of in your home folder.
+- Fixed (brain-dump, cache-clock, compaction-keeper): when several chats wrote to the shared log at the same moment, a
+  line could be lost.
+
+### auto-reconnect 1.1.0
+- Fixed: chats stopped by "Request blocked before it reached Anthropic's API" (some VPN exits) were left alone, because
+  Claude Code reports this as a bad request. They are now waited out and resumed.
+- Changed: checks go on for 12 hours (every 5 minutes after the first half hour) instead of 30 minutes, and resumes that
+  keep failing lead to a 10-minute pause before the mod gives up.
+- Added: a drop that was being waited out when Claude Code closed is picked up again within 2 hours.
+- Fixed: a check that never answered ended the checking; a refused resume was not tried again; a message you sent in the
+  first 3 seconds did not stop it; a late answer could still say "Resuming" after you had typed.
+- Fixed: a `/compact` cut off by the connection was followed by a stray "continue".
+
+### brain-dump 1.0.2
+- Fixed: when the app put your original message back over the finished brief, the brief was gone from the prompt box. It
+  is now restored, unless you have started editing.
+- Fixed: a model call that never answered held your message for good; it is now sent as you typed it.
+- Fixed: an attachment that came back empty or in pieces without data could be saved broken; your message is now sent
+  as is, with its attachments.
+
+### compaction-keeper 1.0.2
+- Fixed: instructions given with `/compact` were not counted, so the whole could pass the 10,000 characters Claude Code
+  reads; the state file is now cut to make room for them.
+- Added: a compaction that fails is written to the log.
+
 ## 2026-12-19 - cache-clock 1.0.2 and docs
 
 ### cache-clock 1.0.2

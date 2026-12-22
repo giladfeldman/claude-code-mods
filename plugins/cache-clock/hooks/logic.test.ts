@@ -7,7 +7,7 @@ import * as L from './logic'
 
 const T = 1_765_620_000_000
 const clockAt = (over: Partial<CacheClockClock> = {}): CacheClockClock => ({ ...L.emptyClock(), lastReplyEnd: T, realReplyEnd: T, ttlMs: L.TTL_1H, ttlSource: 'detected', detectedTtlMs: L.TTL_1H, tokens: 50_000, now: T, ...over })
-const tickAt = (now: number, warm: CacheClockWarm, over: Partial<L.TickInput> = {}): L.TickInput => ({ now, lastTickAt: now - 1_000, off: false, hidden: false, autowarm: true, warm, clock: clockAt(), working: false, inFlight: false, ...over })
+const tickAt = (now: number, warm: CacheClockWarm, over: Partial<L.TickInput> = {}): L.TickInput => ({ now, lastTickAt: now - 1_000, off: false, hidden: false, autowarm: true, warm, clock: clockAt(), working: false, inTool: false, inFlight: false, ...over })
 
 test('sleep: a tick gap over 2 minutes stops; the first tick after a load and normal ticks do not', () => {
   const w = L.newWarm('auto', T, 0, T)
@@ -61,11 +61,17 @@ test('applyPing: success moves the clock forward only; failures retry and stop a
   expect(L.applyPing(w, clockAt({ lastReplyEnd: T + HOUR_(2) }), { kind: 'ok', usage: { read: 1, write: 0, input: 0, out: 0 } }, T).lastReplyEnd).toBe(T + HOUR_(2))
   let f = w
   for (let i = 1; i <= 3; i++) {
-    const r = L.applyPing(f, c, { kind: 'failed', error: 'api error 529' }, T + i)
+    const r = L.applyPing(f, c, { kind: 'failed', error: 'api error 400' }, T + i)
     expect(r.warm.retryAt).toBe(T + i + 20_000)
     expect(r.lastReplyEnd).toBe(T)
     expect(r.stop === null).toBe(i < 3)
     f = r.warm
+  }
+  // A failure the network explains keeps trying, once a minute, for as long as the cache is still warm.
+  for (const error of ['api error 529', 'api error 403', 'api error 0', 'no answer within 2 minutes']) {
+    const early = L.applyPing({ ...w, failures: 2 }, c, { kind: 'failed', error }, T + 50 * L.MIN)
+    expect([error, early.stop, early.warm.retryAt]).toEqual([error, null, T + 51 * L.MIN])
+    expect(L.applyPing({ ...w, failures: 9 }, c, { kind: 'failed', error }, T + 59 * L.MIN + 1).stop?.why).toMatch(/pings in a row failed/)
   }
   expect(L.applyPing(w, c, { kind: 'nothing-to-fork' }, T).stop?.why).toBe('no reply to keep warm yet')
 })
@@ -202,6 +208,47 @@ test('switches: missing keys are defaults; a broken file is an error the caller 
   expect(L.setSwitchKey('{oops', 'k', true)).toBeNull()
 })
 
+test('a shared log: a line another chat wrote in between is kept; a refusing disk is given up', async () => {
+  let text = 'a\n'
+  let version = 5
+  let rival = 'b\n'
+  const file: L.SharedFile = {
+    read: async () => ({ version, text }),
+    write: async (t, ifVersion) => {
+      if (rival) {
+        text += rival
+        rival = ''
+        version++
+      }
+      if (ifVersion !== version) return false
+      text = t
+      version++
+      return true
+    },
+    sleep: async () => undefined,
+  }
+  expect(await L.changeShared(file, old => L.appendCapped(old, 'c'))).toBe(true)
+  expect(text).toBe('a\nb\nc\n')
+  let reads = 0
+  const broken = { ...file, read: async (): Promise<never> => { reads++; throw new Error('EACCES') } }
+  expect(await L.changeShared(broken, x => x)).toBe(false)
+  expect(reads).toBe(5)
+})
+
+test('the home folder comes only from an installed copy, not from any folder called .claude', () => {
+  expect(L.homeFromRoot('C:\\Users\\me\\.claude\\plugins\\cache\\x\\cache-clock\\1.0.0')).toBe('C:/Users/me')
+  expect(L.homeFromRoot('C:/work/repo/.claude/worktrees/w1/plugins/cache-clock')).toBe('')
+})
+
+test('sent texts leave the prompt box, a draft stays', () => {
+  const sent = 'release both, but fix all issues first'
+  expect(L.boxWithout(sent + sent, [sent])).toBe('')
+  expect(L.boxWithout(`${sent}\n\nand my new draft`, [sent])).toBe('and my new draft')
+  expect(L.boxWithout('my new draft', [sent])).toBeNull()
+  expect(L.boxWithout('yes', ['yes'])).toBe('')
+  expect(L.boxWithout('yes, and also this', ['yes'])).toBeNull()
+})
+
 test('log lines: ISO time, 8-char session, text; only the last 200 kept', () => {
   expect(L.logLine(T, 'abcdef12-3456', 'two\nlines')).toBe('2025-12-13T10:00:00.000Z abcdef12 two lines')
   let log = ''
@@ -230,3 +277,36 @@ test('formats: mm:ss, k tokens, cold ago, the bar, colours, word count', () => {
 function HOUR_(n: number): number {
   return n * L.HOUR
 }
+
+test('a network failure is told from one that waiting cannot fix', () => {
+  for (const t of [
+    'Error during compaction: API Error: Connection dropped (ECONNRESET). The response above may be incomplete.',
+    'Error during compaction: API Error: Connection lost mid-response. The response above may be incomplete.',
+    "API Error: Request blocked before it reached Anthropic's API (HTTP 403) · the network this request came from isn't allowed",
+    'api error 403',
+    'api error 0',
+    'api error 529',
+    'no answer within 2 minutes',
+    'unable to verify the first certificate',
+    'The request was aborted: connection closed',
+  ]) {
+    expect([t, L.isNetworkFailure(t), L.isCancelled(t)]).toEqual([t, true, false])
+  }
+  for (const t of ['api error 429', 'api error 400', 'prompt is too long', "You've hit your usage limit", 'Not enough messages to compact.', 'timeout', '']) {
+    expect([t, L.isNetworkFailure(t)]).toEqual([t, false])
+  }
+  expect(L.isCancelled('Compaction canceled.')).toBe(true)
+})
+
+test('a /compact answer that says it failed is a failure; its success text is not', () => {
+  expect(L.commandFailed('Error during compaction: API Error: x')).toBe(true)
+  expect(L.commandFailed('Not enough messages to compact.')).toBe(true)
+  expect(L.commandFailed('Compacted (ctrl+o to see full summary)')).toBe(false)
+  expect(L.commandFailed('')).toBe(false)
+})
+
+test('a kept message is read back whole or not at all', () => {
+  const h = { savedAt: 5, phase: 'sending' as const, held: ['a'], raw: ['a'] }
+  expect(L.parseHeld(JSON.stringify(h))).toEqual(h)
+  for (const bad of ['', '{half', 'null', '{}', '{"savedAt":5,"held":[],"raw":[]}', '{"savedAt":5,"held":[1],"raw":["a"]}']) expect(L.parseHeld(bad)).toBe(null)
+})
