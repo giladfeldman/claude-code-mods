@@ -408,21 +408,55 @@ export function holdLines(h: CacheClockHold): { head: string; message: string; t
   }
 }
 
+/** Where a text stands in the box. A short one must be a block of its own: "yes" is also part of a draft. */
+function placesOf(box: string, t: string): number[] {
+  const at: number[] = []
+  for (let i = box.indexOf(t); i >= 0; i = box.indexOf(t, i + t.length)) if (t.length >= 20 || isBlock(box, i, t.length)) at.push(i)
+  return at
+}
+
+function isBlock(box: string, at: number, length: number): boolean {
+  return /(^|\n[ \t]*\n)\s*$/.test(box.slice(0, at)) && /^\s*($|\n[ \t]*\n)/.test(box.slice(at + length))
+}
+
+function cutOut(box: string, at: number, length: number): string {
+  const [left, right] = [box.slice(0, at), box.slice(at + length)]
+  if (!isBlock(box, at, length)) return left + right
+  return [left.trimEnd(), right.trimStart()].filter(x => x !== '').join('\n\n')
+}
+
 /**
  * What the prompt box should hold once texts in it have been sent: the box without them. Null when the box holds
  * none of them. The app puts a message a hook stopped back in the box, sometimes twice, and next to whatever is
- * there (seen live 2026-12-23). A short text only counts when it is all the box holds: "yes" is also part of a draft.
+ * there (seen live 2026-12-23).
  */
 export function boxWithout(box: string, texts: readonly string[]): string | null {
   let rest = box
   let hit = false
   for (const t of texts.map(x => x.trim()).filter(x => x !== '').sort((a, b) => b.length - a.length)) {
-    if (t.length < 20 && rest.split(t).join('').trim() !== '') continue
-    if (!rest.includes(t)) continue
-    rest = rest.split(t).join('')
-    hit = true
+    for (const at of placesOf(rest, t).reverse()) {
+      rest = cutOut(rest, at, t.length)
+      hit = true
+    }
   }
   return hit ? rest.trim() : null
+}
+
+/** The box with these messages in it once each, when the app has put its own copy of one next to the mod's; else null. */
+export function boxOnce(box: string, items: readonly HeldItem[]): string | null {
+  const mine = items.map(boxText).join('\n\n')
+  const raws = [...new Set(items.map(i => i.raw.trim()))].filter(t => t !== '').sort((a, b) => b.length - a.length)
+  let out = box
+  for (const raw of raws) {
+    // Not a copy: the one with the list of its attachments, or one inside a longer message.
+    const isPart = (at: number) =>
+      items.some(i => i.files.length > 0 && i.raw.trim() === raw && out.startsWith(boxText(i).trim(), at)) ||
+      raws.some(t => t.length > raw.length && placesOf(out, t).some(p => p <= at && at + raw.length <= p + t.length))
+    const places = placesOf(out, raw)
+    const surplus = Math.max(0, places.length - placesOf(mine, raw).length)
+    for (const at of places.filter(p => !isPart(p)).reverse().slice(0, surplus)) out = cutOut(out, at, raw.length)
+  }
+  return out === box ? null : out.trim()
 }
 
 export function modeName(mode: CacheClockMode): string {

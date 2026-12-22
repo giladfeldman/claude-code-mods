@@ -375,6 +375,7 @@ export const register: Register = on => {
       const known = lastFailure
       lastFailure = undefined
       if (e.reason === 'error') {
+        await isOtherChat($) // the turn's own chat, before the wait below
         void log($, `turn ended with error (probing=${drop ? 'yes' : 'no'}, classified=${known === undefined ? 'no' : known})`)
         // Also when it is the resumed turn, while the app is still confirming the resume.
         if (known === undefined && (!drop || drop.failedAgain === false) && !compacting) {
@@ -382,8 +383,8 @@ export const register: Register = on => {
           grace = $.clock.after(CLASSIFY_GRACE_MS, () => {
             grace = undefined
             if (lastFailure !== undefined) return // StopFailure arrived in time
-            // The chat may be a new one: say so first, or the first check would take the drop for the old chat's.
-            void isOtherChat($).then(() => startDrop($, 'turn error with no StopFailure'))
+            // Another chat by now: what failed is not in it.
+            void isOtherChat($).then(isOther => (isOther ? undefined : startDrop($, 'turn error with no StopFailure')))
           })
         }
       }

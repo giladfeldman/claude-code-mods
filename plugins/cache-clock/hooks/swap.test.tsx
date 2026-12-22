@@ -329,4 +329,117 @@ for (const surface of SURFACES) {
     expect(w.box).toBe(`${MSG} and more`)
     expect(logText(w)).not.toMatch(/error/)
   })
+
+  // ---- the fourth review: what the fixes above left open
+
+  for (const [name, isTaken] of [
+    ['takes', true],
+    ['refuses', false],
+  ] as const) {
+    test(`[${surface}] two messages, the first on its way, another chat and no prompt box; the app ${name} the first: back there, each is right`, LONG, async ($, on) => {
+      const w = await coldChat($, on, surface)
+      w.submitDelayMs = 20_000
+      if (!isTaken) w.refuseTimes = 9
+      await send($, w, MSG)
+      await w.clock.advance(6_000)
+      await send($, w, LATE)
+      w.boxGone = true
+      w.sid = OTHER
+      await w.clock.advance(3 * MIN)
+      expect(texts(w)).toEqual(isTaken ? [MSG] : [])
+      expect(kept(w).map(k => [k.phase, k.raw]).sort()).toEqual((isTaken ? [['offer', [LATE]]] : [['offer', [MSG]], ['offer', [LATE]]]).sort())
+      w.boxGone = false
+      w.sid = SID
+      await w.clock.advance(2 * MIN)
+      expect(texts(w)).toEqual(isTaken ? [MSG] : []) // nothing is sent by itself
+      expect(w.box).toBe(isTaken ? LATE : `${MSG}\n\n${LATE}`)
+      expect(kept(w)).toEqual([])
+    })
+  }
+
+  test(`[${surface}] turned off with one message on its way, one waiting and no prompt box: each file says how it stands`, MEDIUM, async ($, on) => {
+    const w = await coldChat($, on, surface)
+    w.submitDelayMs = 20_000
+    await send($, w, MSG)
+    await w.clock.advance(6_000)
+    await send($, w, LATE)
+    w.boxGone = true
+    await $.session.end({ reason: 'unload', sessionId: SID, resume: { id: SID } } as never)
+    expect(kept(w).map(k => [k.phase, k.raw]).sort()).toEqual([['offer', [LATE]], ['sending', [MSG]]])
+  })
+
+  test(`[${surface}] a short message comes back next to the app's copy and a draft: each once`, MEDIUM, async ($, on) => {
+    const w = await coldChat($, on, surface)
+    w.appPutsBack = true
+    await send($, w, MSG)
+    await w.clock.advance(1_000)
+    w.rowsDelayMs = 2_000
+    w.box = 'also check the totals'
+    const two = send($, w, 'use blue')
+    await w.clock.advance(500)
+    w.sid = OTHER
+    await w.clock.advance(MIN)
+    await two
+    expect(w.box).toBe(`${MSG}\n\nuse blue\n\nalso check the totals`)
+  })
+
+  test(`[${surface}] a message typed while the first goes back in the box, with a slow disk: each once`, MEDIUM, async ($, on) => {
+    const w = await coldChat($, on, surface)
+    w.appPutsBack = true
+    w.refuseOwnSubmit = 'busy'
+    await send($, w, MSG)
+    w.box = ''
+    w.fillDelayMs = 2_000
+    let two: Promise<unknown> | null = null
+    for (let i = 0; i < 40 && !two; i++) {
+      await w.clock.advance(1_000)
+      if (/sending failed/.test(logText(w))) {
+        w.logDelayMs = 3_000
+        two = send($, w, LATE)
+      }
+    }
+    await w.clock.advance(MIN)
+    await two
+    expect(w.box).toBe(`${MSG}\n\n${LATE}`)
+  })
+
+  test(`[${surface}] an offered message that another program has claimed: once in this box, it is offered nowhere else`, MEDIUM, async ($, on) => {
+    const w = await setup($, on, { surface, ttl: '5m', tokens: 210_000, files: { [HELD]: file({ phase: 'offer' }) }, lastAssistantTs: iso(T0 - 20 * MIN), boxGone: true })
+    await w.clock.advance(10_000)
+    takenBy(w, HELD, 'other')
+    w.boxGone = false
+    await w.clock.advance(10_000)
+    expect(w.box).toBe(MSG)
+    expect(kept(w)).toEqual([])
+  })
+
+  test(`[${surface}] the disk refuses the new file of a recovered message at first: the old one goes once the new one stands`, MEDIUM, async ($, on) => {
+    const w = await setup($, on, { surface, ttl: '5m', tokens: 210_000, files: { [HELD]: file() }, lastAssistantTs: iso(T0 - 20 * MIN), writeFails: 1 })
+    w.compactDelayMs = 2 * MIN
+    w.sessionCompact = 'refuse'
+    expect(kept(w).map(k => k.path)).toEqual([HELD])
+    await reply($, w) // the clock runs
+    await w.clock.advance(40_000)
+    expect(kept(w).map(k => k.raw)).toEqual([[MSG]])
+    expect(kept(w)[0]!.path).not.toBe(HELD)
+    await w.clock.advance(5 * MIN)
+    expect(texts(w)).toEqual([MSG])
+    expect(kept(w)).toEqual([])
+  })
+
+  for (const [name, first, want] of [
+    ['both waiting', {}, { sent: [MSG], box: '' }],
+    ['one offered', { phase: 'offer' }, { sent: [] as string[], box: MSG }],
+  ] as const) {
+    test(`[${surface}] the same message in two files after a restart (${name}): once`, MEDIUM, async ($, on) => {
+      const w = await setup($, on, {
+        surface, ttl: '5m', tokens: 210_000, lastAssistantTs: iso(T0 - 20 * MIN),
+        files: { [HELD.replace('.json', '-1.json')]: file(), [HELD.replace('.json', '-2.json')]: file(first) },
+      })
+      await w.clock.advance(20_000)
+      expect(texts(w)).toEqual([...want.sent])
+      expect(w.box).toBe(want.box)
+      expect(kept(w)).toEqual([])
+    })
+  }
 }

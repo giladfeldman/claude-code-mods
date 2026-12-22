@@ -69,7 +69,7 @@ All notable changes, per mod. Format: [Keep a Changelog](https://keepachangelog.
 - Fixed: a check that never answered ended the checking; a refused resume was not tried again; a message you sent in the
   first 3 seconds did not stop it, nor did one sent while the resume was being handed over; a late answer could still say
   "Resuming" after you had typed.
-- Fixed: after `/clear` during a drop, "continue" was sent into the new chat.
+- Fixed: after `/clear` during a drop, or within 3 seconds of a failed turn, "continue" was sent into the new chat.
 - Fixed: a command that starts no turn, such as `/keepwarm`, ended the waiting, and the chat stayed stopped.
 - Fixed: a `/compact` cut off by the connection was followed by a stray "continue".
 

@@ -125,6 +125,10 @@ export type World = {
   rowsDelayMs: number
   /** Files that cannot be read just now, and how many more times. */
   readFails: Map<string, number>
+  /** How many more writes of a kept message the disk refuses. */
+  writeFails: number
+  /** How long a line in the log takes. */
+  logDelayMs: number
   /** The app puts a stopped message of the person in the box itself, next to what is there (seen live 2026-12-23). */
   appPutsBack: boolean
   /** The connection check never settles at all. */
@@ -150,6 +154,7 @@ export type Options = {
   boxGone?: boolean
   scanCrash?: string
   readFails?: Record<string, number>
+  writeFails?: number
 }
 
 export const okFork = (read: number, write = 0): ForkResult => ({
@@ -249,6 +254,8 @@ export async function setup($: $T, on: On, o: Options): Promise<World> {
     rows: o.rows ?? [],
     rowsDelayMs: 0,
     readFails: new Map(Object.entries(o.readFails ?? {})),
+    writeFails: o.writeFails ?? 0,
+    logDelayMs: 0,
     appPutsBack: false,
     probeHangs: false,
     probes: [],
@@ -281,7 +288,12 @@ export async function setup($: $T, on: On, o: Options): Promise<World> {
     return (w.files.has(key(e.path)) ? { value: w.files.get(key(e.path))! } : { deny: 'ENOENT' })
   })
   on('fs.stat', (_, e) => ({ value: { kind: 'file', size: 0, mtimeMs: 0, isLink: false, version: w.versions.get(key(e.path)) ?? 1 } }) as never)
-  on('fs.write', (_, e) => {
+  on('fs.write', async (_, e) => {
+    if (w.writeFails > 0 && /cache-clock-held.*\.json$/.test(e.path) && !w.files.has(key(e.path))) {
+      w.writeFails--
+      return { deny: 'ENOSPC' }
+    }
+    if (w.logDelayMs && key(e.path) === LOG) await clock.sleep(w.logDelayMs)
     if (w.rival && key(e.path) === LOG) {
       w.files.set(LOG, `${w.files.get(LOG) ?? ''}${w.rival}\n`)
       w.versions.set(LOG, (w.versions.get(LOG) ?? 1) + 1)

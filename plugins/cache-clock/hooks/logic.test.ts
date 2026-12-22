@@ -328,3 +328,17 @@ test('a message counts as said only where it is the message, not part of another
   expect(L.timesSaid(['yes', 'yes please', ' yes\n'], 'yes')).toBe(2)
   expect(L.timesSaid(['before. please build the export page. after', 'x'], 'please build  the export page.')).toBe(1)
 })
+
+test('box: a short text is taken out where it stands on its own, and a copy of the app only once', () => {
+  const long = 'please build the new export page for the reports team'
+  expect(L.boxWithout(`yes\n\nand also this`, ['yes'])).toBe('and also this')
+  expect(L.boxWithout(`${long} and more`, [long])).toBe('and more')
+  const item = (raw: string, files: string[] = []) => ({ raw, files })
+  expect(L.boxOnce(`${long}\n\nyes`, [item(long), item('yes')])).toBeNull()
+  expect(L.boxOnce(`${long}\n\nyes\n\nyes\n\nmy draft`, [item(long), item('yes')])).toBe(`${long}\n\nyes\n\nmy draft`)
+  expect(L.boxOnce(`${long} and more`, [item(long)])).toBeNull()
+  expect(L.boxOnce(`${long}\n\n${long} now`, [item(long), item(`${long} now`)])).toBeNull() // one is part of the other
+  const withFile = L.boxText(item(long, ['C:/a.png']))
+  expect(L.boxOnce(`${long}\n\n${withFile}`, [item(long, ['C:/a.png'])])).toBe(withFile)
+  expect(L.boxOnce(`${withFile}\n\n${long}`, [item(long, ['C:/a.png'])])).toBe(withFile)
+})

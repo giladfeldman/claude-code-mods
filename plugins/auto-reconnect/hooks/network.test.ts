@@ -342,6 +342,16 @@ test('after /clear the first turn fails and the app does not say why: this chat 
   expect(w.submitted.length).toBe(1)
 })
 
+test('a turn fails, the app does not say why, and another chat is opened at once: nothing goes into that one', LONG, async ($, on) => {
+  const w = await setup($, on)
+  await $.turn.start({ text: 'x', turnId: 't1' } as never)
+  await $.turn.complete({ answer: '', durationMs: 5, isAborted: false, turnId: 't1', reason: 'error' } as never)
+  await w.go(1_000)
+  w.sid = '99999999-3456-7890-abcd-ef1234567890'
+  await w.go(5 * MIN)
+  expect(w.submitted).toEqual([])
+})
+
 test('the resumed turn fails while the app is still confirming the resume: tried again', LONG, async ($, on) => {
   const w = await setup($, on)
   w.submitMs = 20_000
