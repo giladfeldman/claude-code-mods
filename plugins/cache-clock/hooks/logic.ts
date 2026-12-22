@@ -60,6 +60,8 @@ export const CLASSIFY_WAIT_MS = 20 * SEC
 export const NET_RETRY_MS = MIN
 /** How long the app gets to confirm the held message before a new message is treated as usual again. */
 export const SEND_CONFIRM_MS = 30_000
+/** After that long the same words again are a new message, whether or not the app has confirmed the first. */
+export const UNCONFIRMED_MS = 10 * 60_000
 /**
  * How long the held message waits, once the chat is compacted, for one the app has been holding: a message
  * typed during a compaction is let go about half a second after it ends (seen live 2026-12-22).
@@ -525,10 +527,10 @@ export type HeldItem = {
  * being handed over, so it may have gone in. `offer`: only the person sends it. `owner` and `beat` say which running
  * program has it. `held` (the texts as sent) is what versions before 1.1.0's release read.
  */
-export type Held = { savedAt: number; phase: 'waiting' | 'sending' | 'offer'; items: HeldItem[]; owner: string; beat: number }
+export type Held = { savedAt: number; phase: 'waiting' | 'sending' | 'offer'; items: HeldItem[]; owner: string; beat: number; /** An `offer` that may have gone in before. */ isDoubt?: boolean }
 
 export function heldJson(h: Held): string {
-  return `${JSON.stringify({ savedAt: h.savedAt, phase: h.phase, held: h.items.map(heldText), raw: h.items.map(i => i.raw), files: h.items.map(i => i.files), seen: h.items.map(i => i.seen ?? null), owner: h.owner, beat: h.beat })}\n`
+  return `${JSON.stringify({ savedAt: h.savedAt, phase: h.phase, held: h.items.map(heldText), raw: h.items.map(i => i.raw), files: h.items.map(i => i.files), seen: h.items.map(i => i.seen ?? null), owner: h.owner, beat: h.beat, ...(h.isDoubt ? { isDoubt: true } : {}) })}\n`
 }
 
 /** The saved messages, or null when the file is broken or empty. */
@@ -550,16 +552,21 @@ export function parseHeld(json: string): Held | null {
       items: isNew ? raw.map((t, i) => ({ raw: t, files: (files as string[][])[i]!, ...seenOf(i) })) : held.map(t => ({ raw: t, files: [] })),
       owner: typeof d.owner === 'string' ? d.owner : '',
       beat: typeof d.beat === 'number' ? d.beat : 0,
+      ...(d.isDoubt === true ? { isDoubt: true } : {}),
     }
   } catch {
     return null
   }
 }
 
-/** How many of the chat's messages hold this text; a short one must be the whole message, as "yes" is in many. */
+/**
+ * How many of the chat's messages hold this text. A short one must be the whole message or a line of its own (the app
+ * can join two waiting messages into one), as "yes" is in many.
+ */
 export function timesSaid(said: readonly string[], text: string): number {
   const want = collapse(text)
-  return said.map(collapse).filter(t => (want.length < 20 ? t === want : t.includes(want))).length
+  if (want.length >= 20) return said.filter(t => collapse(t).includes(want)).length
+  return said.filter(t => collapse(t) === want || t.split('\n').some(line => collapse(line) === want)).length
 }
 
 /** The files a message names with @. The app attaches those only to a message the person sends. */

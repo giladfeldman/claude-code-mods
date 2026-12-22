@@ -102,9 +102,11 @@ meanwhile cannot be held: it goes ahead, with a notice. What happens when someth
 | Claude Code refuses the message | Tries twice more, then puts it back in the box. |
 | You open another chat in the same window (`/clear`, `/resume`) while it waits | Never sends it into the other chat. Puts it in the prompt box, with a notice. |
 | The prompt box cannot be filled (a chat that is not on screen) | Keeps the message on disk and puts it in the box as soon as the chat shows one, also after a restart. |
-| Two Claude Code programs have the same chat open | Only one of them sends the message. |
+| Two Claude Code programs have the same chat open | Only one of them sends the message. What you type in the other one afterwards is still sent there. |
+| Claude Code never confirms that it took the message | Keeps the copy on disk until the message stands in the chat. The same words sent again are stopped once, with a notice; send them once more and they go. |
+| You turn the mod off in `/plugins` while a message waits | Puts the message back in the box. With no box to fill, the notice names the file that holds it. |
 | Claude Code is closed, or the mod reloads, while it compacts | When the chat is next opened, carries on: compacts if that was not done, and sends. |
-| It was closed just as the message was being sent, the message is over 12 hours old, the chat has gone on since, or the mod has been switched off | Puts the message in the prompt box and leaves it to you, so nothing is sent twice. |
+| It was closed just as the message was being sent, the message is over 12 hours old, the chat has gone on since, or the mod has been switched off | Puts the message in the prompt box and leaves it to you. If it may have gone in already, the notice says so. |
 
 After a message has gone back to the box, pressing Enter sends it without compacting again.
 

@@ -121,6 +121,12 @@ export type World = {
   sid: string
   /** The rows of the chat. */
   rows: { role: string; text: string }[]
+  /** How long the app takes to hand out the chat's rows. */
+  rowsDelayMs: number
+  /** Files that cannot be read just now, and how many more times. */
+  readFails: Map<string, number>
+  /** The app puts a stopped message of the person in the box itself, next to what is there (seen live 2026-12-23). */
+  appPutsBack: boolean
   /** The connection check never settles at all. */
   probeHangs: boolean
   probes: number[]
@@ -143,6 +149,7 @@ export type Options = {
   rows?: { role: string; text: string }[]
   boxGone?: boolean
   scanCrash?: string
+  readFails?: Record<string, number>
 }
 
 export const okFork = (read: number, write = 0): ForkResult => ({
@@ -240,6 +247,9 @@ export async function setup($: $T, on: On, o: Options): Promise<World> {
     downError: 'server_error',
     sid: SID,
     rows: o.rows ?? [],
+    rowsDelayMs: 0,
+    readFails: new Map(Object.entries(o.readFails ?? {})),
+    appPutsBack: false,
     probeHangs: false,
     probes: [],
     statuses: [],
@@ -262,7 +272,14 @@ export async function setup($: $T, on: On, o: Options): Promise<World> {
   })
   const key = (p: string) => p.split('\\').join('/')
   on('fs.exists', (_, e) => ({ value: w.files.has(key(e.path)) }))
-  on('fs.read', (_, e) => (w.files.has(key(e.path)) ? { value: w.files.get(key(e.path))! } : { deny: 'ENOENT' }))
+  on('fs.read', (_, e) => {
+    const fails = w.readFails.get(key(e.path)) ?? 0
+    if (fails > 0) {
+      w.readFails.set(key(e.path), fails - 1)
+      return { deny: 'EBUSY' }
+    }
+    return (w.files.has(key(e.path)) ? { value: w.files.get(key(e.path))! } : { deny: 'ENOENT' })
+  })
   on('fs.stat', (_, e) => ({ value: { kind: 'file', size: 0, mtimeMs: 0, isLink: false, version: w.versions.get(key(e.path)) ?? 1 } }) as never)
   on('fs.write', (_, e) => {
     if (w.rival && key(e.path) === LOG) {
@@ -297,7 +314,10 @@ export async function setup($: $T, on: On, o: Options): Promise<World> {
     return { value: (clock.now() < w.downUntil ? { isAnswered: false, reason: 'api-error', status: w.downStatus, error: w.downError, usage } : { isAnswered: true, text: 'OK', model: 'haiku', usage }) as never }
   })
   on('session.id', () => ({ value: w.sid }))
-  on('session.messages', () => ({ value: w.rows }) as never)
+  on('session.messages', async () => {
+    if (w.rowsDelayMs) await clock.sleep(w.rowsDelayMs)
+    return { value: w.rows } as never
+  })
   on('session.info', () => ({ value: { transcriptPath: 'C:/Users/tester/.claude/projects/p/x.jsonl' } }) as never)
   on('session.usage', () => ({ value: { startedAt: 0, context: { tokens: w.tokens, window: 1_000_000 }, rateLimits: [] } }) as never)
   on('process.run', async (_, e) => {
@@ -403,6 +423,13 @@ export async function setup($: $T, on: On, o: Options): Promise<World> {
   on('turn.complete', (_, e) => ({ text: e.answer }))
   await $.session.start({ cwd: '/', surface: o.surface, isInteractive: true } as never)
   return w
+}
+
+/** The person sends a message; when a hook stops it, the app can put its own copy in the box. */
+export async function send($: $T, w: World, text: string): Promise<string | undefined> {
+  const r = (await $.prompt.submit(typed(text))) as { drop?: string }
+  if (r.drop !== undefined && w.appPutsBack) w.box = [w.box, text].filter(t => t !== '').join('\n\n')
+  return r.drop
 }
 
 /** A real main-chat reply: turn start then turn complete. */

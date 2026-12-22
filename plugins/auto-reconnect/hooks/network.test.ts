@@ -357,3 +357,32 @@ test('a usage limit is no network problem, whatever an older row of the chat say
   expect(isTransient('billing_error', undefined, '403 Forbidden')).toBe(false)
   expect(isTransient('authentication_failed', undefined, '403 Forbidden')).toBe(true)
 })
+
+for (const [name, takeOver] of [
+  ['the person sends a message', async ($: $T) => void (await $.prompt.submit({ text: 'stop, do this instead', origin: { kind: 'composer' }, wait: false } as never))],
+  ['another chat is opened', async (_: $T, w: { sid: string }) => void (w.sid = '99999999-3456-7890-abcd-ef1234567890')],
+] as const) {
+  test(`the resumed turn fails while the app is still confirming the resume, and then ${name}: nothing more goes in`, LONG, async ($, on) => {
+    const w = await setup($, on)
+    w.submitMs = 20_000
+    await fail($)
+    await w.go(10_000)
+    await fail($)
+    await takeOver($, w)
+    const before = w.submitted.length
+    await w.go(10 * MIN)
+    expect(w.submitted.slice(before).filter(t => /connection to the API dropped/.test(t)).length).toBe(1) // the one on its way
+    expect(w.files.has(PENDING)).toBe(false)
+  })
+}
+
+test('the resumed turn fails while the app is still confirming, and the app does not say why: tried again', LONG, async ($, on) => {
+  const w = await setup($, on)
+  w.submitMs = 20_000
+  await fail($)
+  await w.go(10_000)
+  await $.turn.start({ text: 'x', turnId: 't1' } as never)
+  await $.turn.complete({ answer: '', durationMs: 5, isAborted: false, turnId: 't1', reason: 'error' } as never)
+  await w.go(5 * MIN)
+  expect(w.submitted.length).toBe(2)
+})

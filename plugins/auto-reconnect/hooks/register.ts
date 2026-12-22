@@ -294,9 +294,11 @@ async function probe($: EngineInterface, d: Drop) {
     await $.clock.sleep(wait)
     if (drop !== d || (await isOtherChat($))) return
   }
-  if (drop === d) drop = undefined
+  // The person has taken over, or went to another chat, while the app was still confirming: nothing more goes in.
+  if (drop !== d || (await isOtherChat($)) || drop !== d) return
+  drop = undefined
   void savePending($, undefined)
-  if ((d.failedAgain as boolean | undefined) && !drop) return startDrop($, 'the resumed turn failed at once')
+  if (d.failedAgain as boolean | undefined) return startDrop($, 'the resumed turn failed at once')
   $.ui.toast('Connection is back. Resuming this session.')
 }
 
@@ -374,7 +376,8 @@ export const register: Register = on => {
       lastFailure = undefined
       if (e.reason === 'error') {
         void log($, `turn ended with error (probing=${drop ? 'yes' : 'no'}, classified=${known === undefined ? 'no' : known})`)
-        if (known === undefined && !drop && !compacting) {
+        // Also when it is the resumed turn, while the app is still confirming the resume.
+        if (known === undefined && (!drop || drop.failedAgain === false) && !compacting) {
           grace?.cancel()
           grace = $.clock.after(CLASSIFY_GRACE_MS, () => {
             grace = undefined

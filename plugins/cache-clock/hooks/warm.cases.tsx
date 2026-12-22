@@ -174,6 +174,27 @@ export function cases(surface: (typeof SURFACES)[number]): void {
     expect(w.jsonl.some(l => l.ev === 'stop')).toBe(false)
   })
 
+  test(`[${surface}] a second tool of the same answer after a ping does not turn the clock back`, LONG, async ($, on) => {
+    on('session.append', (_, e, next) => next(e))
+    const w = await setup($, on, { surface, ttl: '1h' })
+    await reply($, w) // the silent keep warm starts
+    await $.turn.start({ text: 'go', turnId: 'q1' } as never)
+    await $.session.append({ door: 'response', message: { role: 'assistant', content: [] } } as never)
+    const ask = () => $.tool.call({ tool: 'AskUserQuestion', questions: [{ question: 'Which?', header: 'Pick', multiSelect: false, options: [{ label: 'A', description: 'a' }, { label: 'B', description: 'b' }] }] } as never)
+    w.answers = ['A', 'A']
+    w.askDelayMs = 55 * MIN
+    const one = ask()
+    await w.clock.advance(55 * MIN + 5_000)
+    await one
+    expect(w.forks.length).toBe(1)
+    const two = ask()
+    await w.clock.advance(51 * MIN)
+    expect(w.forks.length).toBe(2)
+    expect(w.jsonl.some(l => l.ev === 'stop')).toBe(false)
+    await w.clock.advance(5 * MIN)
+    await two
+  })
+
   test(`[${surface}] a turn nobody typed (a background task ends) during a ping is a real turn`, LONG, async ($, on) => {
     const w = await setup($, on, { surface, ttl: '1h' })
     await reply($, w)

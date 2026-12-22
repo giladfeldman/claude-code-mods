@@ -76,12 +76,19 @@ type CompactRun = {
   path: string
   /** The file is no longer needed: nothing may write it again. */
   isGone: boolean
-  /** The file has been written at least once. */
-  isSaved: boolean
-  /** Another running program has taken the messages over (this one stood still for too long). */
-  isTaken: boolean
+  /** The messages as they stand in its file. When another running program takes the file over, these are that one's. */
+  saved: L.HeldItem[]
+  /** Files from before a restart whose messages this run carries; they go when its own does. */
+  older: string[]
   /** The messages went back to the person. */
   isReturned: boolean
+  /** The chat whose prompt box they go back to. */
+  offerIn: string
+  /** They had been handed over when the app closed, so they may have gone in. */
+  isDoubt: boolean
+  /** Opens when the message before has its place; `saving` counts those that have none yet. */
+  gate: Promise<void>
+  saving: number
 }
 let compactRun: CompactRun | null = null
 /** Open while it is being decided whether a message is held. */
@@ -91,10 +98,14 @@ let offers: CompactRun[] = []
 let offering = false
 /** Files that a run of this copy still answers for. */
 const busyPaths = new Set<string>()
-/** Words handed over that the app has not confirmed: the same again within that time is once too often. */
-const unconfirmed = new Set<string>()
+/** Words handed over that the app has not confirmed, and until when the same again is taken for a repeat (once). */
+const unconfirmed = new Map<string, number>()
+/** Runs with messages the app has not confirmed. */
+let unsureRuns: CompactRun[] = []
 /** When to look for kept files again; 0: nothing is left to look for. */
 let lookAt = 0
+/** How often in a row looking for them went wrong. */
+let lookFails = 0
 let recovering = false
 /** When the main chat's model last answered. */
 let lastResponseAt = 0
@@ -671,6 +682,11 @@ async function heldDir($: $T): Promise<string> {
   return h ? `${h}/.claude/cache-clock-held` : ''
 }
 
+/** Never a name that was used before, also not by the program that ran before this one. */
+function heldPath(dir: string, chat: string, savedAt: number): string {
+  return dir && chat ? `${dir}/${chat}-${savedAt}-${me}-${++runs}.json` : ''
+}
+
 /** A run of its own file each: a message still kept from before must not be written over. */
 async function newRun($: $T, items: L.HeldItem[], savedAt: number, chat = sid): Promise<CompactRun> {
   const dir = await heldDir($)
@@ -678,7 +694,7 @@ async function newRun($: $T, items: L.HeldItem[], savedAt: number, chat = sid): 
   const stopped = new Promise<void>(resolve => {
     stop = resolve
   })
-  const path = dir && chat ? `${dir}/${chat}-${savedAt}-${++runs}.json` : ''
+  const path = heldPath(dir, chat, savedAt)
   busyPaths.add(path)
   return {
     sid: chat,
@@ -695,35 +711,62 @@ async function newRun($: $T, items: L.HeldItem[], savedAt: number, chat = sid): 
     beatAt: savedAt,
     path,
     isGone: false,
-    isSaved: false,
-    isTaken: false,
+    saved: [],
+    older: [],
     isReturned: false,
+    offerIn: chat,
+    isDoubt: false,
+    gate: Promise.resolve(),
+    saving: 0,
   }
 }
+
+const allOf = (run: CompactRun): L.HeldItem[] => [...run.unsure, ...run.out, ...run.items]
 
 /** Keeps the run's messages on disk, so a closed app or a restarted mod can still send them. */
 function saveHeld($: $T, run: CompactRun): Promise<void> {
   heldChain = heldChain.then(async () => {
-    const items = [...run.unsure, ...run.out, ...run.items]
-    if (!run.path || run.isGone || run.isTaken || !items.length) return
     try {
-      if (run.isSaved && (await $.fs.exists(run.path))) {
-        const now = L.parseHeld(String(await $.fs.read(run.path)))
-        if (now && now.owner !== me) {
-          run.isTaken = true
-          await log($, 'another running program has taken the held message over')
-          return
+      for (let i = 0; i < 5; i++) {
+        if (!run.path || run.isGone || !allOf(run).length) return
+        const { version, text } = await readShared($, run.path)
+        const now = await nowOf($)
+        // A file only changes hands after its owner stood still for a while; the other one removes it when it is done.
+        const isOthers = version ? (L.parseHeld(text)?.owner ?? me) !== me : now - run.beatAt >= L.BEAT_STALE_MS
+        if (run.saved.length && isOthers) {
+          await loseSaved($, run)
+          continue
         }
+        const items = allOf(run)
+        const phase = run.stage === 'returning' ? 'offer' : run.unsure.length || run.out.length ? 'sending' : 'waiting'
+        const json = L.heldJson({ savedAt: run.savedAt, phase, items, owner: me, beat: now, isDoubt: run.isDoubt })
+        if (!(await $.fs.write(run.path, json, { ifVersion: version })).isSet) continue // changed since it was read
+        run.beatAt = now
+        run.saved = items
+        return
       }
-      run.beatAt = await nowOf($)
-      const phase = run.stage === 'returning' ? 'offer' : run.unsure.length || run.out.length ? 'sending' : 'waiting'
-      await $.fs.write(run.path, L.heldJson({ savedAt: run.savedAt, phase, items, owner: me, beat: run.beatAt }))
-      run.isSaved = true
+      await log($, 'held message could not be kept on disk: its file keeps changing')
     } catch (err) {
       await log($, `held message could not be kept on disk: ${L.errText(err)}`)
     }
   })
   return heldChain
+}
+
+/** Another running program has the saved messages now. What was typed here since is still this one's, in a new file. */
+async function loseSaved($: $T, run: CompactRun): Promise<void> {
+  await log($, 'another running program has taken the held message over')
+  const path = heldPath(await heldDir($), run.sid, run.savedAt)
+  const rest = (items: L.HeldItem[]) => items.filter(i => !run.saved.includes(i))
+  run.items = rest(run.items)
+  run.out = rest(run.out)
+  run.unsure = rest(run.unsure)
+  run.saved = []
+  busyPaths.delete(run.path)
+  busyPaths.add(path)
+  run.path = path
+  // Nothing of its own left to wait for: later messages take the ordinary way.
+  if (!allOf(run).length && run.stage === 'compacting') endRun($, run)
 }
 
 function removeFile($: $T, path: string): Promise<void> {
@@ -741,7 +784,17 @@ function removeFile($: $T, path: string): Promise<void> {
 function dropHeld($: $T, run: CompactRun): Promise<void> {
   run.isGone = true
   busyPaths.delete(run.path)
-  return run.isTaken ? Promise.resolve() : removeFile($, run.path)
+  for (const path of run.older.splice(0)) void removeFile($, path)
+  heldChain = heldChain.then(async () => {
+    try {
+      if (!run.path) return
+      const { version, text } = await readShared($, run.path)
+      if (version && (L.parseHeld(text)?.owner ?? me) === me) await $.fs.remove(run.path)
+    } catch {
+      // an old file is pruned later
+    }
+  })
+  return heldChain
 }
 
 /** Removes the file, or keeps it for the messages the app has not confirmed yet. */
@@ -782,6 +835,9 @@ function wishFor($: $T, wish: 'send' | 'back'): void {
 
 // ---------------------------------------------------------------- one process, more than one chat
 
+const OTHER_CHAT = 'You opened another chat while your message was waiting.'
+const BACK_IN_BOX = 'cache-clock: another chat was opened; your message is back in the prompt box.'
+
 /**
  * /clear, /resume and the like swap the chat under a running mod, and /clear raises no session.start for it. A held
  * message must not follow into the other chat, so the id is read again before every step that touches the chat.
@@ -808,11 +864,11 @@ async function switchChat($: $T, id: string): Promise<void> {
   view = { ...view, demo: false, working: false, hold: null }
   await publish($)
   // What had been handed over already is the app's; the rest is the person's again.
-  if (run && run.stage !== 'over' && run.items.length) await putBack($, run, 'You opened another chat while your message was waiting.')
+  if (run && run.stage !== 'over' && run.items.length) await putBack($, run, OTHER_CHAT)
   else if (run) endRun($, run)
   if (!view.off) await detectTtl($)
   await publish($)
-  await recoverHeld($)
+  void recoverHeld($) // reading a long chat takes time, and whoever asked for the chat's id waits here
 }
 
 /** Forgets what belonged to the chat before. */
@@ -825,18 +881,20 @@ function resetChat($: $T): void {
   lastCompactionAt = 0
   lastPersonMsgAt = 0
   for (const o of offers) busyPaths.delete(o.path) // offered again when their chat is back
-  offers = offers.filter(o => !o.isSaved)
+  offers = offers.filter(o => !o.saved.length)
+  for (const o of offers) o.offerIn = sid // nowhere on disk: this is the only copy
+  unconfirmed.clear()
   letThrough = false
   lookAt = 0
+  lookFails = 0
   lastResponseAt = 0
   $.ui.status(undefined)
 }
 
-/** Whether the run still stands, in the chat it began in. */
+/** Whether the run still stands, in the chat it began in, and is not being given back. */
 async function stands($: $T, run: CompactRun): Promise<boolean> {
-  if (run.stage === 'over') return false
   await sameChat($)
-  return (run.stage as Stage) !== 'over' && run.sid === sid
+  return run.stage !== 'over' && run.stage !== 'returning' && run.sid === sid
 }
 
 // ---------------------------------------------------------------- handing messages over
@@ -872,7 +930,8 @@ async function joinedLate($: $T, run: CompactRun): Promise<boolean> {
 }
 
 /** The person's message takes the held text along: one message, theirs last, with its own attachments. */
-async function join($: $T, run: CompactRun, e: PromptSubmitInput, pass: Pass): Promise<PromptSubmitResult> {
+async function join($: $T, run: CompactRun, s: Submission): Promise<PromptSubmitResult> {
+  const { e, pass } = s
   let done: (ok: boolean) => void = () => undefined
   run.joined = new Promise(resolve => {
     done = resolve
@@ -882,6 +941,15 @@ async function join($: $T, run: CompactRun, e: PromptSubmitInput, pass: Pass): P
   try {
     await countSeen($, run.out)
     await saveHeld($, run)
+    await sameChat($)
+    if (run.sid !== sid) {
+      const batch = run.out.splice(0)
+      if (s.chat !== sid) batch.push(await keptItem($, e))
+      await giveBack($, batch, run, OTHER_CHAT)
+      if (s.chat === sid || s.isGivenUp()) return pass()
+      onceSoon($, batch)
+      return { drop: BACK_IN_BOX }
+    }
     const r = await pass({ ...e, text: [...run.out.map(L.heldText), e.text].join('\n\n') })
     ok = r.drop === undefined
     return r
@@ -909,16 +977,22 @@ async function clearBox($: $T, texts: readonly string[]): Promise<void> {
 }
 
 /** The app puts a stopped message back in the box itself, so the mod's copy can stand next to it: one is enough. */
-async function onceInBox($: $T, text: string, raw: string): Promise<void> {
+async function onceInBox($: $T, items: readonly L.HeldItem[]): Promise<void> {
   try {
     const box = (await $.prompt.read()).text.trim()
-    const rest = L.boxWithout(box, [text, raw])
-    if (rest === null) return
-    const once = [text.trim(), rest].filter(t => t !== '').join('\n\n')
-    if (box !== once) await $.prompt.fill({ text: once, mode: 'replace' })
+    const times = (t: string) => box.split(t).length - 1
+    const isDoubled = (i: L.HeldItem) => i.raw.trim() !== '' && times(i.raw.trim()) > items.filter(x => x.raw.trim() === i.raw.trim()).length
+    if (!items.some(isDoubled)) return
+    const rest = L.boxWithout(box, items.flatMap(i => [L.boxText(i), L.heldText(i), i.raw]))
+    if (rest !== null) await $.prompt.fill({ text: [...items.map(L.boxText), rest].filter(t => t !== '').join('\n\n'), mode: 'replace' })
   } catch {
     // it stays as it is
   }
+}
+
+/** The app's own copy comes a moment after the hook has answered. */
+function onceSoon($: $T, items: readonly L.HeldItem[]): void {
+  $.clock.after(2_500, () => void onceInBox($, items))
 }
 
 /** Puts the texts in the box, above whatever the person has typed there. False when there is no box to fill. */
@@ -947,7 +1021,7 @@ async function fillBox($: $T, texts: () => string[], known: () => string[]): Pro
  * Gives every held message back to the person: in the box, with any that arrives while it does so. A chat that is
  * not on screen has no box to fill: then the messages stay on disk, are tried again, and the mod says so.
  */
-async function putBack($: $T, run: CompactRun, why: string): Promise<void> {
+async function putBack($: $T, run: CompactRun, why: string, isLast = false): Promise<void> {
   run.stage = 'returning'
   run.isReturned = true
   run.stop()
@@ -960,15 +1034,17 @@ async function putBack($: $T, run: CompactRun, why: string): Promise<void> {
     return
   }
   const kept = saveHeld($, run) // while it still counts as "returning"
-  offers.push(run)
+  run.offerIn = sid
+  if (!isLast) offers.push(run)
   await kept
   endRun($, run)
   await log($, `the prompt box did not take the message; kept in ${run.path}`)
+  if (isLast) return toast($, `${why} Your message was NOT sent. Its text is kept in ${run.path}.`, 30_000)
   toast($, `${why} Your message was NOT sent. It is kept, and is offered to you again as soon as this chat shows its prompt box.`, 15_000)
 }
 
 /** Gives messages of a run back that has ended already. */
-async function giveBack($: $T, items: L.HeldItem[], from: CompactRun, why: string): Promise<void> {
+async function giveBack($: $T, items: L.HeldItem[], from: { savedAt: number; sid: string }, why: string): Promise<void> {
   if (items.length) await putBack($, await newRun($, items, from.savedAt, from.sid), why)
 }
 
@@ -979,10 +1055,11 @@ async function offerAgain($: $T): Promise<void> {
   try {
     for (const run of [...offers]) {
       // Another program has given it back.
-      if (run.isSaved && !(await $.fs.exists(run.path))) offers = offers.filter(o => o !== run)
+      if (run.saved.length && !(await $.fs.exists(run.path))) offers = offers.filter(o => o !== run)
     }
+    await sameChat($)
     // All at once, the oldest first: Enter sends them in the order they were written.
-    const all = [...offers].sort((a, b) => a.savedAt - b.savedAt)
+    const all = offers.filter(o => o.offerIn === sid).sort((a, b) => a.savedAt - b.savedAt)
     const items = all.flatMap(o => o.items)
     if (!items.length || compactRun) return
     if (!(await fillBox($, () => items.map(L.boxText), () => items.flatMap(i => [L.boxText(i), L.heldText(i), i.raw])))) return
@@ -992,7 +1069,8 @@ async function offerAgain($: $T): Promise<void> {
       run.items = []
       await settleFile($, run)
     }
-    toast($, 'A message of yours that was not sent is back in the prompt box: press Enter to send it.', 15_000)
+    const isDoubt = all.some(o => o.isDoubt)
+    toast($, isDoubt ? 'A message of yours may not have been sent. It is back in the prompt box: if it is not in the chat yet, press Enter to send it.' : 'A message of yours that was not sent is back in the prompt box: press Enter to send it.', 15_000)
   } catch {
     // the next look may do better
   } finally {
@@ -1003,6 +1081,9 @@ async function offerAgain($: $T): Promise<void> {
 /** Hands one text to the app; a refusal is tried again twice. Throws when it is still refused. */
 async function submitText($: $T, run: CompactRun, text: string): Promise<void> {
   for (let i = 0; ; i++) {
+    // Right before each try: what came before (reading the chat, a pause) takes time.
+    await sameChat($)
+    if (run.sid !== sid) throw new Error('another chat was opened')
     try {
       const r = await $.prompt.submit({ text, asUser: true })
       if (r.drop !== undefined) throw new Error(r.drop)
@@ -1012,25 +1093,20 @@ async function submitText($: $T, run: CompactRun, text: string): Promise<void> {
       if (wait === undefined) throw err
       await log($, `the app refused the message (${L.errText(err)}); trying again`)
       await $.clock.sleep(wait)
-      await sameChat($)
-      if (run.sid !== sid) throw err
     }
   }
 }
 
-/** Hands over what the run holds, as one message. False when the app does not take it. */
-async function handOver($: $T, run: CompactRun): Promise<boolean> {
-  const batch = run.items.splice(0)
-  run.out = batch
-  await countSeen($, batch)
+/** Hands over what the run holds, as one message. How many went in; null when the app does not take it. */
+async function handOver($: $T, run: CompactRun): Promise<number | null> {
+  run.out = run.items.splice(0)
+  await countSeen($, run.out)
   await saveHeld($, run)
-  if (run.isTaken) {
-    run.out = []
-    return true
-  }
+  const batch = run.out
+  if (!batch.length) return 0 // another program has them now
   const text = batch.map(L.heldText).join('\n\n')
   const settled = () => {
-    run.out = run.out === batch ? [] : run.out
+    run.out = run.out.filter(i => !batch.includes(i))
     run.unsure = run.unsure.filter(i => !batch.includes(i))
     for (const i of batch) unconfirmed.delete(i.raw.trim())
   }
@@ -1044,27 +1120,45 @@ async function handOver($: $T, run: CompactRun): Promise<boolean> {
   const r = await Promise.race([sent, limit.done.then(() => undefined)])
   limit.cancel()
   if (r === undefined) {
+    run.unsure.push(...run.out)
     run.out = []
-    run.unsure.push(...batch)
-    for (const i of batch) unconfirmed.add(i.raw.trim())
+    unsureRuns.push(run)
+    const until = (await nowOf($)) + L.UNCONFIRMED_MS
+    if (run.sid === sid) for (const i of run.unsure) unconfirmed.set(i.raw.trim(), until)
     await log($, 'the app has not confirmed the held message; its file stays until it does')
     // The file is the only copy if the app closes now. It goes when the message shows up, one way or the other.
     void sent.then(async late => {
+      const open = run.unsure.filter(i => batch.includes(i))
       settled()
-      if (late !== null) await giveBack($, await notInChat($, batch), run, 'cache-clock could not send your message.')
+      // In another chat the messages say nothing about this one.
+      if (late !== null) await giveBack($, run.sid === sid ? await notInChat($, open) : open, run, 'cache-clock could not send your message.')
       await settleFile($, run)
     })
-    return true
+    return batch.length
   }
   if (r === null) {
     settled()
     await clearBox($, [text, ...batch.map(i => i.raw)])
-    return true
+    return batch.length
   }
+  run.items.unshift(...run.out)
   run.out = []
-  run.items.unshift(...batch)
   await log($, `sending failed (${r})`)
-  return false
+  return null
+}
+
+/** Messages the app never confirmed but that stand in the chat by now have arrived: nothing is left to keep. */
+async function checkUnsure($: $T): Promise<void> {
+  unsureRuns = unsureRuns.filter(r => r.unsure.length)
+  for (const run of unsureRuns) {
+    if (run.sid !== sid) continue
+    const open = await notInChat($, run.unsure)
+    const arrived = run.unsure.filter(i => !open.includes(i))
+    if (!arrived.length || run.sid !== sid) continue
+    run.unsure = run.unsure.filter(i => !arrived.includes(i))
+    for (const i of arrived) unconfirmed.delete(i.raw.trim())
+    await settleFile($, run)
+  }
 }
 
 /** The person's messages in the chat; null when they cannot be read. */
@@ -1099,18 +1193,21 @@ async function sendRun($: $T, run: CompactRun, how: string): Promise<void> {
   // A message that arrives while an earlier one is on its way waits for its turn here.
   while (run.items.length) {
     if (!(await stands($, run))) return
-    const count = run.items.length
-    if (!(await handOver($, run))) {
+    const count = await handOver($, run)
+    if (count === null) {
       if (await stands($, run)) return putBack($, run, 'cache-clock could not send your message.')
+      if (run.stage === 'returning') return // whoever gives the run back takes these along
       // The chat was swapped while the app was refusing: the run is over, the messages are still the person's.
       if (offers.includes(run)) return saveHeld($, run)
-      await giveBack($, run.items.splice(0), run, 'You opened another chat while your message was waiting.')
+      await giveBack($, run.items.splice(0), run, OTHER_CHAT)
       await settleFile($, run)
       return
     }
+    if (!count) continue
     await log($, n ? 'late message sent after the held one' : `${how}; held message sent (${count} message${count === 1 ? '' : 's'})`)
     n += count
   }
+  if ((run.stage as Stage) === 'returning') return
   endRun($, run) // in the same breath as the check above
   await settleFile($, run)
 }
@@ -1119,6 +1216,7 @@ async function sendRun($: $T, run: CompactRun, how: string): Promise<void> {
 
 /** One compaction. Never throws. */
 async function compactOnce($: $T, run: CompactRun, instructions: string, before: number): Promise<{ ok: boolean; how: string }> {
+  await checkUnsure($) // afterwards the chat no longer shows what was said before
   const seen = compactionsSeen
   const limit = after($, L.COMPACT_MAX_MS)
   try {
@@ -1231,37 +1329,50 @@ async function recoverHeld($: $T): Promise<void> {
   try {
     const dir = await heldDir($)
     if (!dir || !chat) return
+    const isStill = async (): Promise<boolean> => (await sameChat($), sid === chat)
     const files = await $.fs.list(dir).catch(() => []) // no folder: nothing was ever kept
     const names = files.filter(f => f.kind === 'file' && f.name.startsWith(chat) && f.name.endsWith('.json')).map(f => f.name)
     const now = await nowOf($)
     const mine: { path: string; saved: L.Held }[] = []
     let isBusy = false
-    for (const name of names.sort()) {
-      const path = `${dir}/${name}`
-      if (busyPaths.has(path)) continue // on its way, or offered already
+    const take = async (path: string): Promise<void> => {
       const { version, text } = await readShared($, path)
       const saved = L.parseHeld(text)
       if (!saved) {
         if (version) await log($, 'a kept message could not be read; removed')
-        await removeFile($, path)
-        continue
+        return removeFile($, path)
       }
       // Another program that has this chat open, or one that closed a moment ago: its file stops changing then.
       if (saved.phase !== 'offer' && saved.owner !== me && now - saved.beat < L.BEAT_STALE_MS) {
         isBusy = true
-        continue
+        return
       }
       // Of two programs that find the file only one gets it.
       if ((await $.fs.write(path, L.heldJson({ ...saved, owner: me, beat: now }), { ifVersion: version })).isSet) mine.push({ path, saved })
     }
-    if (isBusy) lookAt = now + L.BEAT_STALE_MS / 2
+    let failed = 0
+    for (const name of names.sort()) {
+      const path = `${dir}/${name}`
+      if (busyPaths.has(path)) continue // on its way, or offered already
+      try {
+        await take(path)
+      } catch (err) {
+        failed++ // a virus scanner can hold a file for a moment; the others must not wait for it
+        await log($, `a kept message could not be read (${L.errText(err)}); looking again later`)
+      }
+    }
+    // The person went to another chat: the files stay where they are and are found when this one is opened again.
+    if (!(await isStill())) return
+    lookFails = failed ? lookFails + 1 : 0
+    if (isBusy || failed) lookAt = now + (L.BEAT_STALE_MS / 2) * 2 ** Math.min(lookFails, 8)
     if (!mine.length) return
-    if (compactRun || chat !== sid) {
+    if (compactRun) {
       // The person was quicker. Nothing may go in behind their back now.
       for (const m of mine) await offerFile($, m.path, m.saved)
       return
     }
     const scan = await scanTranscript($).catch(() => null)
+    if (!(await isStill())) return
     const canSend = (s: L.Held) =>
       s.phase === 'waiting' &&
       now - s.savedAt <= L.HELD_SEND_MAX_MS &&
@@ -1272,6 +1383,7 @@ async function recoverHeld($: $T): Promise<void> {
     const send: typeof mine = []
     for (const m of mine) {
       const items = m.saved.phase === 'sending' ? await notInChat($, m.saved.items) : m.saved.items
+      if (!(await isStill())) return
       if (items.length < m.saved.items.length) await log($, 'a kept message had gone in after all')
       m.saved = { ...m.saved, items }
       if (!items.length) await removeFile($, m.path)
@@ -1282,11 +1394,8 @@ async function recoverHeld($: $T): Promise<void> {
       }
     }
     if (!send.length) return void offerAgainSoon($)
-    if (compactRun || chat !== sid) {
-      for (const m of send) await offerFile($, m.path, m.saved)
-      return
-    }
-    const run = await newRun($, send.flatMap(m => m.saved.items), send[0]!.saved.savedAt)
+    const run = await newRun($, send.flatMap(m => m.saved.items), send[0]!.saved.savedAt, chat)
+    if (!(await isStill())) return
     if (compactRun) {
       for (const m of send) await offerFile($, m.path, m.saved)
       return
@@ -1294,7 +1403,8 @@ async function recoverHeld($: $T): Promise<void> {
     compactRun = run
     void showHold($, 'compacting')
     await saveHeld($, run)
-    for (const m of send) await removeFile($, m.path)
+    if (run.saved.length) for (const m of send) await removeFile($, m.path) // not before they stand in the new one
+    else for (const m of send) run.older.push(m.path), busyPaths.add(m.path)
     await log($, 'a message held when the app closed: carrying on with it')
     toast($, 'cache-clock kept a message from before the app closed and is sending it now.', 8_000)
     const done = scan!.lastBoundaryMs > run.savedAt
@@ -1306,6 +1416,7 @@ async function recoverHeld($: $T): Promise<void> {
     offerAgainSoon($)
   } catch (err) {
     await log($, `kept message could not be recovered: ${L.errText(err)}`)
+    if (chat === sid) lookAt = (await nowOf($)) + (L.BEAT_STALE_MS / 2) * 2 ** Math.min(++lookFails, 8)
   } finally {
     recovering = false
   }
@@ -1322,7 +1433,10 @@ async function offerFile($: $T, path: string, saved: L.Held): Promise<void> {
   busyPaths.delete(run.path)
   busyPaths.add(path)
   run.path = path
+  run.saved = run.items // the file is this program's by now
+  run.beatAt = await nowOf($)
   run.isReturned = true
+  run.isDoubt = saved.isDoubt || saved.phase === 'sending'
   run.stage = 'returning'
   await saveHeld($, run)
   run.stage = 'over'
@@ -1346,21 +1460,35 @@ const again = ($: $T, run: CompactRun, raw: string) => {
   for (const wait of [700, 3_000]) $.clock.after(wait, () => void (run.isReturned ? undefined : clearBox($, [raw])))
 }
 
+/** A message as the mod keeps it when it goes back to the person whatever happens. */
+async function keptItem($: $T, e: PromptSubmitInput): Promise<L.HeldItem> {
+  const files = await holdAttachments($, e)
+  if (files === null) toast($, 'cache-clock could not keep the attachment; please add it again.', 15_000)
+  return { raw: e.text, files: files ?? [] }
+}
+
+/** Lets the message through, unless its chat was swapped meanwhile: a question can stay open for long. */
+async function go($: $T, s: Submission): Promise<PromptSubmitResult> {
+  await sameChat($)
+  if (s.isGivenUp() || !s.chat || s.chat === sid) return s.pass()
+  const item = await keptItem($, s.e)
+  if (s.isGivenUp()) return s.pass()
+  await putBack($, await newRun($, [item], await nowOf($), s.chat), OTHER_CHAT)
+  onceSoon($, [item])
+  return { drop: BACK_IN_BOX }
+}
+
 async function holdAndCompact($: $T, s: Submission, before: number): Promise<PromptSubmitResult> {
   const { e, pass } = s
   const files = await holdAttachments($, e)
-  if (files === null) return pass()
+  if (files === null) return go($, s)
   const item = { raw: e.text, files }
   const run = await newRun($, [item], await nowOf($), s.chat)
   // The real size, not the one a live test pretends: a smaller chat afterwards is how a compaction is recognised.
   const size = (await liveTokens($)) ?? before
   await sameChat($)
   if (s.isGivenUp()) return pass()
-  if (run.sid !== sid) {
-    // The chat was swapped while it was being decided (a question can stay open for long).
-    await putBack($, run, 'You opened another chat while your message was waiting.')
-    return { drop: 'cache-clock: another chat was opened; your message is back in the prompt box.' }
-  }
+  if (run.sid !== sid) return go($, s)
   if (compactRun && compactRun.stage !== 'over') return behindRun($, compactRun, s) // never two at once
   settle('a new compaction starts')
   compactRun = run
@@ -1382,32 +1510,52 @@ async function holdAndCompact($: $T, s: Submission, before: number): Promise<Pro
 
 /** A message that arrives while others wait: it goes in with them or right after them, never ahead. */
 async function behindRun($: $T, run: CompactRun, s: Submission): Promise<PromptSubmitResult> {
-  const { e, pass } = s
+  const { e } = s
   const same = () => [...run.out, ...run.items].some(i => i.raw.trim() === e.text.trim())
-  if (run.stage === 'ready' && !run.joined && !same()) return join($, run, e, pass)
+  const canJoin = () => run.stage === 'ready' && !run.joined
+  if (canJoin() && !run.saving && !same()) return join($, run, s)
   // The same words again (sent twice because nothing seemed to happen): once is enough.
   if (!e.attachments?.length && same()) {
     await log($, 'the same message was sent again while it waits; kept once')
     again($, run, e.text)
     return { drop: 'cache-clock: this message is already kept and goes in as soon as the chat is compacted.' }
   }
-  const files = await holdAttachments($, e)
-  if (files === null) {
-    toast($, 'cache-clock could not keep the attachment, so this message goes in before the one that waits.', 8_000)
-    return pass()
+  // Saving an attachment takes time, and a later message without one must not pass it.
+  const before = run.gate
+  let open: () => void = () => undefined
+  run.gate = new Promise(resolve => {
+    open = resolve
+  })
+  run.saving++
+  const item: L.HeldItem = { raw: e.text, files: [] }
+  let isLate: boolean
+  let isBack: boolean
+  try {
+    const files = await holdAttachments($, e)
+    const limit = after($, L.DECIDE_WAIT_MS)
+    await Promise.race([before, limit.done])
+    limit.cancel()
+    if (files === null) {
+      toast($, 'cache-clock could not keep the attachment, so this message goes in before the one that waits.', 8_000)
+      return go($, s)
+    }
+    // Saving takes time, so look again: the run may have ended, or is about to hand its messages over.
+    if (run.stage === 'over' || s.isGivenUp()) return go($, s)
+    if (canJoin()) return join($, run, s)
+    item.files = files
+    isLate = run.stage !== 'compacting'
+    isBack = run.stage === 'returning'
+    run.items.push(item)
+  } finally {
+    run.saving--
+    open()
   }
-  // Saving takes time, so look again: the run may have ended, or is about to hand its messages over.
-  if (run.stage === 'over' || s.isGivenUp()) return pass()
-  if (run.stage === 'ready' && !run.joined) return join($, run, e, pass)
-  const item = { raw: e.text, files }
-  const isLate = run.stage !== 'compacting'
-  const isBack = run.stage === 'returning'
-  run.items.push(item)
   if (!isLate) void showHold($, 'compacting')
   await saveHeld($, run)
   if (s.isGivenUp()) run.items = run.items.filter(i => i !== item)
   again($, run, e.text)
   await log($, isLate ? 'message follows the one being sent' : 'message queued behind the running compaction')
+  if (isBack) onceSoon($, [...run.items])
   if (isBack) return { drop: 'cache-clock: this message goes back in the prompt box together with the one before it.' }
   return {
     drop: isLate
@@ -1422,7 +1570,12 @@ const isDeciding = (): boolean => deciding !== null
 async function compactFirst($: $T, s: Submission): Promise<PromptSubmitResult> {
   await sameChat($)
   s.chat = sid
-  if (!s.e.attachments?.length && unconfirmed.has(s.e.text.trim())) return { drop: 'cache-clock: this message has been handed over already; no need to send it again.' }
+  const words = s.e.text.trim()
+  if (!s.e.attachments?.length && unconfirmed.has(words)) {
+    const isRepeat = (await nowOf($)) < unconfirmed.get(words)!
+    unconfirmed.delete(words) // said once: whoever sends it yet again means it
+    if (isRepeat) return { drop: 'cache-clock: this message has been handed over already. If it does not show up in the chat, send it once more.' }
+  }
   if (deciding) {
     let isLate = false
     const limit = after($, L.DECIDE_WAIT_MS)
@@ -1433,7 +1586,7 @@ async function compactFirst($: $T, s: Submission): Promise<PromptSubmitResult> {
   const run = compactRun
   if (run && run.stage !== 'over') return behindRun($, run, s)
   // Still nothing decided (a question about the first is open, or reading the chat is slow): this one just goes.
-  if (isDeciding() || s.e.turnId !== undefined) return s.pass()
+  if (isDeciding() || s.e.turnId !== undefined) return go($, s)
   let done: () => void = () => undefined
   const mine = new Promise<void>(resolve => {
     done = resolve
@@ -1448,11 +1601,11 @@ async function compactFirst($: $T, s: Submission): Promise<PromptSubmitResult> {
 }
 
 async function decide($: $T, s: Submission): Promise<PromptSubmitResult> {
-  const { e, pass } = s
+  const { e } = s
   const now = await nowOf($)
   if (letThrough) {
     await log($, 'sent without compacting, as the person chose')
-    return pass()
+    return go($, s)
   }
   const forced = await autotestArmed($, now)
   let selftest = false
@@ -1461,7 +1614,7 @@ async function decide($: $T, s: Submission): Promise<PromptSubmitResult> {
   } catch {
     selftest = false
   }
-  if (!forced && (compactionRunning || (lastCompactionAt > 0 && now - lastCompactionAt < L.COMPACT_QUIET_MS))) return pass()
+  if (!forced && (compactionRunning || (lastCompactionAt > 0 && now - lastCompactionAt < L.COMPACT_QUIET_MS))) return go($, s)
 
   let state: L.ColdState
   let plan: L.CompactPlan
@@ -1476,13 +1629,13 @@ async function decide($: $T, s: Submission): Promise<PromptSubmitResult> {
     state = await coldState($, now)
     plan = L.compactPlan(state, L.wordCount(e.text))
   }
-  if (plan === 'send') return pass()
+  if (plan === 'send') return go($, s)
 
   if (!forced && !selftest) {
     const scan = await scanTranscript($).catch(() => null) // the failure is already logged
     if (L.alreadyCompacted({ seenCompactionAt: lastCompactionAt, realReplyEnd: clock.realReplyEnd, scan })) {
       await log($, `skipped compaction: already compacted with no reply since (${state.cold ? 'cold' : 'warm'}, ${L.kTokens(state.tokens)})`)
-      return pass()
+      return go($, s)
     }
   }
 
@@ -1500,13 +1653,13 @@ async function decide($: $T, s: Submission): Promise<PromptSubmitResult> {
       ])
     } catch (err) {
       await log($, `compact offer skipped (${where}): classifier failed: ${L.errText(err)}`)
-      return pass()
+      return go($, s)
     } finally {
       limit.cancel()
     }
     if (label !== L.LABEL_NEW) {
       await log($, `no compact offer (${where}): classifier said ${label ?? 'nothing'}`)
-      return pass()
+      return go($, s)
     }
     let choice = L.OPT_AS_IS
     try {
@@ -1516,15 +1669,17 @@ async function decide($: $T, s: Submission): Promise<PromptSubmitResult> {
     }
     await log($, `compact offer (${where}): classifier ${label}, choice: ${choice}`)
     if (choice === L.OPT_NEW_CHAT) {
-      const saved = await holdAttachments($, e)
-      if (saved === null) toast($, 'cache-clock could not keep the attachment; please add it again in the new chat.', 15_000)
-      const files = saved ?? []
-      const text = L.boxText({ raw: e.text, files })
-      $.clock.after(500, () => void fillBox($, () => [text], () => [text, e.text]))
-      $.clock.after(2_500, () => void onceInBox($, text, e.text))
+      const item = await keptItem($, e)
+      const at = await nowOf($)
+      $.clock.after(500, () => {
+        void (async () => {
+          if (!(await fillBox($, () => [L.boxText(item)], () => [L.boxText(item), e.text]))) await giveBack($, [item], { savedAt: at, sid: s.chat }, 'As you asked:')
+        })()
+      })
+      onceSoon($, [item])
       return { drop: 'Not sent. Your message is back in the prompt box so you can copy it into a new chat.' }
     }
-    if (choice !== L.OPT_COMPACT) return pass()
+    if (choice !== L.OPT_COMPACT) return go($, s)
   } else {
     await log($, `automatic compaction (${where})${forced ? ' [autotest]' : selftest ? ' [selftest]' : ''}`)
   }
@@ -1622,7 +1777,7 @@ export const register: Register = on => {
       if (newSid !== sid || !compactRun) resetChat($)
       sid = newSid
       if (left && left.stage !== 'over') {
-        if (left.items.length) await putBack($, left, 'You opened another chat while your message was waiting.')
+        if (left.items.length) await putBack($, left, OTHER_CHAT)
         else endRun($, left)
       }
       // A reload keeps $.state: take the working copy back from it.
@@ -1699,7 +1854,10 @@ export const register: Register = on => {
   // Switched off or removed in /plugins while a message waits: it goes back to the person first.
   on('session.end', async ($, e, next) => {
     const run = compactRun
-    if (e.reason === 'unload' && run?.items.length && run.stage === 'compacting') await putBack($, run, 'cache-clock was turned off.')
+    if (e.reason === 'unload' && run && run.stage !== 'returning') {
+      if (run.out.length) toast($, `cache-clock was turned off while it was sending your message. If it does not show up in the chat, its text is in ${run.path}.`, 30_000)
+      if (run.items.length) await putBack($, run, 'cache-clock was turned off.', true)
+    }
     return next(e)
   })
 
@@ -1711,7 +1869,8 @@ export const register: Register = on => {
       // The request that asked for this tool has just read the cache: its hour counts from here.
       const now = await nowOf($)
       // One answer can ask for several tools, one after the other: the answer counts, not the last tool.
-      clock = { ...clock, lastReplyEnd: lastResponseAt || now }
+      // A keep-warm ping may have read the cache since.
+      clock = { ...clock, lastReplyEnd: Math.max(clock.lastReplyEnd, lastResponseAt || now) }
       if (warm?.mode === 'pilot') warm = { ...warm, pilotSince: now }
       return await next(e)
     } finally {
@@ -1730,6 +1889,7 @@ export const register: Register = on => {
           if (waiter === waiting) settle('a turn ended without a compaction')
         })
       await afterReply($)
+      await checkUnsure($)
     } catch (err) {
       await log($, `reply bookkeeping failed: ${L.errText(err)}`)
     }
@@ -1741,13 +1901,18 @@ export const register: Register = on => {
     if (isMain) compactionRunning = true
     let r
     try {
+      if (isMain) await checkUnsure($) // afterwards the chat no longer shows what was said before
       r = await next(e)
     } catch (err) {
       // A cut connection ends the compaction here, at once (measured 2026-12-22): do not wait it out.
       // The command that asked for it answers about a second later and says more, so that goes first.
       const why = L.errText(err)
       if (isMain) compactionsFailed++
-      if (isMain) $.clock.after(L.COMMAND_SAYS_MS, () => settle(why))
+      const waiting = waiter
+      if (isMain && waiting)
+        $.clock.after(L.COMMAND_SAYS_MS, () => {
+          if (waiter === waiting) settle(why)
+        })
       throw err
     } finally {
       if (isMain) compactionRunning = false

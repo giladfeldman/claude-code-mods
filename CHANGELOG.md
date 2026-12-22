@@ -32,6 +32,11 @@ All notable changes, per mod. Format: [Keep a Changelog](https://keepachangelog.
   offered again as soon as there is a box.
 - Fixed: a message half handed over when the app closed could be sent a second time later; one that is already in the chat is
   recognised. A chat that cannot be read, or a switched-off mod, now means "offer it back", not "send it".
+- Fixed: the same after "Send as is", or no answer, to the question whether to compact, when you had opened another chat
+  while it was open.
+- Fixed: turning the mod off while a message waited lost the message. It goes back in the prompt box; with no box to fill,
+  the notice names the file that holds it.
+- Fixed: a second tool in the same answer could set the keep-warm clock back to before the last ping.
 - Fixed: a message sent while an earlier one was being handed over, or typed over a running turn, could pass it.
 - Fixed: a compaction that ended late could leave the next one waiting without end.
 - Added: buttons "Put it back in the box" and "Send it now" on a waiting message. After you take a message back or stop a
