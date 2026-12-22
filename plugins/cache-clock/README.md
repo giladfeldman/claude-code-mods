@@ -108,6 +108,17 @@ goes wrong:
 deleted. If any attachment cannot be read or saved, nothing is compacted and the message is sent as is, with its
 attachments.
 
+## Install
+
+In Claude Code:
+
+```
+/plugin marketplace add giladfeldman/claude-code-mods
+/plugin install cache-clock@claude-code-mods
+```
+
+Then `/reload-plugins` in any chat that was already open.
+
 ## Commands
 
 | Command | What it does |

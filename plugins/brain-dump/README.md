@@ -21,6 +21,17 @@ Slash commands and prompts that do not come from you (automations, scheduled tas
 mods) always pass straight through. If shaping fails for any reason, your message is sent
 as you typed it (without the keyword), and a short notice says why.
 
+## Install
+
+In Claude Code:
+
+```
+/plugin marketplace add giladfeldman/claude-code-mods
+/plugin install brain-dump@claude-code-mods
+```
+
+Then `/reload-plugins` in any chat that was already open.
+
 ## Turning it on and off
 
 - `/shape` turns shaping on or off. The choice is remembered across sessions.

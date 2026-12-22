@@ -60,6 +60,10 @@ All notable changes, per mod. Format: [Keep a Changelog](https://keepachangelog.
 - Fixed: instructions given with `/compact` were not counted, so the whole could pass the 10,000 characters Claude Code
   reads; the state file is now cut to make room for them.
 - Added: a compaction that fails is written to the log.
+- Changed: a fault in the hook that watches `/autocompact` now lets the command through by an explicit rule.
+
+### Docs
+- Added: install steps in the README of cache-clock, compaction-keeper and brain-dump.
 
 ## 2026-12-19 - cache-clock 1.0.2 and docs
 

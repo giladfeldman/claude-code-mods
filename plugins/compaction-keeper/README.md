@@ -53,6 +53,17 @@ compaction so it can save its progress first.
    `/autocompact <size>` in the same chat or a model change. It is checked after each tool step and at
    the end of each turn. If the chat's size cannot be read, it stays silent.
 
+## Install
+
+In Claude Code:
+
+```
+/plugin marketplace add giladfeldman/claude-code-mods
+/plugin install compaction-keeper@claude-code-mods
+```
+
+Then `/reload-plugins` in any chat that was already open.
+
 ## Settings
 
 Set them in `/config` (the compaction-keeper rows), or in `settings.json` under

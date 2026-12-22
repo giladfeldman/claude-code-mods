@@ -337,7 +337,7 @@ export const register: Register = (on, options) => {
     const r = await next(e)
     if (e.args.trim()) windowCache = undefined
     return r
-  })
+  }).catch(($, e, next) => next(e))
 
   on('session.compact', async ($, e, next) => {
     if (await isSwitchedOff($)) return next(e)
