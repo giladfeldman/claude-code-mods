@@ -2080,7 +2080,6 @@ export const register: Register = on => {
           </Box>
         </Box>
         {status ? <Text color={status.isAlert ? 'error' : 'suggestion'}>{status.text}</Text> : null}
-        {c.note ? <Text dimColor>{c.note}</Text> : null}
         <Text dimColor>Tip: a keep-warm ping costs a small part of what writing this whole chat to the cache again would.</Text>
       </Box>
     )

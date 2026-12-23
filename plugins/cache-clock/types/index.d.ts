@@ -20,8 +20,6 @@ export type CacheClockClock = {
   tokens: number
   /** The time of the last redraw tick, ms. */
   now: number
-  /** An optional extra line under the band. */
-  note?: string
 }
 
 export type CacheClockPing = {
