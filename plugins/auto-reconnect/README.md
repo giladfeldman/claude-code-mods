@@ -5,7 +5,8 @@ while a VPN reconnects or a laptop joins a new Wi-Fi network.
 
 ## What it does
 
-When a turn of the main chat ends on a network, connection or certificate error, or because the network it goes
+When a turn of the main chat ends on a network, connection or certificate error, on a server error or overload,
+or because the network it goes
 through is not allowed ("Request blocked before it reached Anthropic's API", typical for some VPN exits), the mod:
 
 1. shows "Connection lost" in the status line;
@@ -18,7 +19,8 @@ Every open session does this on its own.
 
 It **never** acts on:
 - authentication, billing, rate-limit, bad-request or output-length errors (a network change
-  cannot fix those);
+  cannot fix those). The exception is a refusal of the network itself ("Request blocked before it reached Anthropic's
+  API", or a plain "403 Forbidden"), which Claude Code may report as a bad request or a sign-in failure;
 - a failure inside a subagent (its parent turn handles it);
 - a `/compact` that fails: nothing was being worked on, so there is nothing to continue.
 
@@ -60,6 +62,8 @@ answer use no tokens. Nothing is sent anywhere else.
 One file per session: `~/.claude/mods-logs/auto-reconnect-<session id>.log`, keeping the last
 300 lines. It records when the mod loaded, each of Claude Code's own retries, failed turns,
 checks and resumes. Useful when reporting an issue.
+While a drop is being waited out, a small `auto-reconnect-pending-<session id>.json` in the same folder notes when it
+began.
 
 ## Tests
 

@@ -54,7 +54,8 @@ switch a mod off, use `claude plugin disable <mod>@claude-code-mods` instead: it
 The mods write logs under `~/.claude/mods-logs/`. brain-dump keeps pasted attachments in
 `~/.claude/mods-logs/brain-dump-attachments/`; cache-clock keeps a message it holds during
 compaction, with its attachments, in `~/.claude/cache-clock-held/` (the message until it is sent or back
-in the prompt box, at most 90 days; attachments 7 days). On/off and hide
+in the prompt box; saved attachments, and any message file left behind, are removed the next time it saves an
+attachment, after 7 and 90 days). On/off and hide
 switches live in `~/.claude/mods/switches.json`. Uninstalling
 leaves these files; delete them by hand if you want them gone.
 

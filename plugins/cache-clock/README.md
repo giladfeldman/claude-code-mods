@@ -91,7 +91,7 @@ has been waiting. Messages you send meanwhile are added to it: they go in togeth
 (the app holds them until the compaction ends, so cache-clock waits 4 seconds for them). A message sent twice goes in
 once. Two buttons under that line end the wait: "Put it back in the box" at any time, and "Send it now" while there is
 no connection. A copy stays in `~/.claude/cache-clock-held/` until the messages are in the chat. A slash command you type
-meanwhile cannot be held: it goes ahead, with a notice. What happens when something goes wrong:
+meanwhile cannot be held: it goes ahead, with a notice (none for `/compact`, `/cacheclock` or `/keepwarm`). What happens when something goes wrong:
 
 | What went wrong | What the mod does |
 | --- | --- |
@@ -103,7 +103,7 @@ meanwhile cannot be held: it goes ahead, with a notice. What happens when someth
 | You open another chat in the same window (`/clear`, `/resume`) while it waits | Never sends it into the other chat. Puts it in the prompt box, with a notice. |
 | The prompt box cannot be filled (a chat that is not on screen) | Keeps the message on disk and puts it in the box as soon as the chat shows one, also after a restart. |
 | Two Claude Code programs have the same chat open | Only one of them sends the message. What you type in the other one afterwards is still sent there. |
-| Claude Code never confirms that it took the message | Keeps the copy on disk until the message stands in the chat. The same words sent again are stopped once, with a notice; send them once more and they go. |
+| Claude Code never confirms that it took the message | Keeps the copy on disk until the message stands in the chat. The same words sent again within 10 minutes are stopped once, with a notice; send them once more and they go. |
 | You turn the mod off in `/plugins` while a message waits | Puts the message back in the box. With no box to fill, the notice names the file that holds it. |
 | Claude Code is closed, or the mod reloads, while it compacts | When the chat is next opened, carries on: compacts if that was not done, and sends. |
 | It was closed just as the message was being sent, the message is over 12 hours old, the chat has gone on since, or the mod has been switched off | Puts the message in the prompt box and leaves it to you. If it may have gone in already, the notice says so. |
@@ -111,8 +111,8 @@ meanwhile cannot be held: it goes ahead, with a notice. What happens when someth
 After a message has gone back to the box, pressing Enter sends it without compacting again.
 
 **Attachments:** before holding a message, every image or file attached to it is saved whole to
-`~/.claude/cache-clock-held/`, and the message gets a note listing the saved paths. Files older than 7 days are
-deleted. If any attachment cannot be read or saved, nothing is compacted and the message is sent as is, with its
+`~/.claude/cache-clock-held/`, and the message gets a note listing the saved paths. Each time it saves one, it
+deletes saved files older than 7 days. If any attachment cannot be read or saved, nothing is compacted and the message is sent as is, with its
 attachments.
 
 **Files named with `@`:** the app attaches those only to a message you send yourself. When cache-clock sends the message
